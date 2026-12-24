@@ -177,7 +177,7 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
             ]
 
         if hits:
-            st.dataframe(hits, use_container_width=True)
+            st.dataframe(hits, width="stretch")
         else:
             st.info("No hits returned.")
 
