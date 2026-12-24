@@ -8,6 +8,7 @@ without breaking when optional packages or a local Neo4j instance are unavailabl
 
 from __future__ import annotations
 
+import inspect
 import importlib
 import logging
 import math
@@ -124,11 +125,27 @@ class TemporalGraphRAGBridge:
             return False
 
         try:
-            self._neo4j_client = client_cls(
-                uri=self.config.neo4j_uri,
-                user=self.config.neo4j_user,
-                password=self.config.neo4j_password,
-            )
+            import inspect
+
+            sig = inspect.signature(client_cls.__init__)
+            params = sig.parameters
+
+            if hasattr(client_cls, "from_env") and len(params) <= 1:
+                self._neo4j_client = client_cls.from_env()
+            elif "config" in params:
+                self._neo4j_client = client_cls(config=self.config)
+            else:
+                kwargs: dict[str, Any] = {}
+                if "uri" in params:
+                    kwargs["uri"] = self.config.neo4j_uri
+                if "username" in params:
+                    kwargs["username"] = self.config.neo4j_user
+                elif "user" in params:
+                    kwargs["user"] = self.config.neo4j_user
+                if "password" in params:
+                    kwargs["password"] = self.config.neo4j_password
+                self._neo4j_client = client_cls(**kwargs)
+
             return True
         except Exception as exc:
             logger.warning("Failed to initialize Neo4jClient: %s", exc)
