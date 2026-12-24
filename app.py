@@ -1,10 +1,4 @@
-"""Streamlit dashboard upgrade for the merged papeer + temporal_graphrag project.
-
-Preserves the existing Streamlit workspace ergonomics while adding a Temporal
-GraphRAG tab that queries the FastAPI bridge (`/health`, `/api/v1/capabilities`,
-`/api/v1/query`, `/api/v1/graph/neighbors`) or falls back to direct local
-`retrieve_temporal_context` calls via `backend/rag_graph_temporal_hook.py`.
-"""
+"""Streamlit workbench for Papeer + Temporal Hybrid GraphRAG with multi-session persistence."""
 
 from __future__ import annotations
 
@@ -12,8 +6,8 @@ import json
 import os
 import sys
 import urllib.error
-import urllib.request
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -23,17 +17,44 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.btw_handler import handle_btw_question  # noqa: E402
+from backend.paper_ingestion import (  # noqa: E402
+    ingest_disk_pdf,
+    ingest_uploaded_pdf,
+    ingest_web_pdf,
+    summarize_session_papers,
+    synthesize_recent_advancements,
+)
+from backend.rag_graph import build_graph  # noqa: E402
 from backend.rag_graph_temporal_hook import (  # noqa: E402
     build_default_bridge,
     retrieve_temporal_context,
 )
+from backend.session_store import SessionStore  # noqa: E402
 from backend.temporal_graphrag_bridge import RetrievalHit  # noqa: E402
 
 DEFAULT_API_URL = os.getenv("PAPEER_API_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
-def _http_json(method: str, url: str, payload: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
-    """Perform a lightweight JSON request to the local FastAPI backend."""
+@st.cache_resource
+def get_store() -> SessionStore:
+    return SessionStore(
+        db_path=Path(os.getenv("SESSIONS_DB_PATH", PROJECT_ROOT / "data" / "sessions.db")),
+        data_dir=Path(os.getenv("SESSIONS_DATA_DIR", PROJECT_ROOT / "data" / "sessions")),
+    )
+
+
+@st.cache_resource
+def get_rag_graph():
+    return build_graph(str(PROJECT_ROOT / "checkpoints.db"))
+
+
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url=url, data=data, headers=headers, method=method)
@@ -41,8 +62,50 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None, tim
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _render_sidebar() -> dict[str, Any]:
-    """Render sidebar controls for API routing, Neo4j status, and hybrid weights."""
+def _render_sidebar(store: SessionStore) -> tuple[str, dict[str, Any]]:
+    st.sidebar.header("Sessions (Persisted)")
+    sessions = store.list_sessions()
+    if not sessions:
+        created = store.create_session("Research Session 1")
+        sessions = [created]
+
+    session_ids = [s["session_id"] for s in sessions]
+    labels = {s["session_id"]: f"{s['title']} ({s['session_id'][:6]})" for s in sessions}
+
+    active_id = st.session_state.get("active_session_id")
+    if active_id not in session_ids:
+        active_id = session_ids[0]
+        st.session_state["active_session_id"] = active_id
+
+    selected_id = st.sidebar.selectbox(
+        "Active Session",
+        options=session_ids,
+        index=session_ids.index(active_id),
+        format_func=lambda sid: labels[sid],
+    )
+    st.session_state["active_session_id"] = selected_id
+
+    with st.sidebar.expander("New / Rename / Delete Session", expanded=False):
+        new_title = st.text_input("New session title", placeholder="e.g. Temporal RAG Survey")
+        if st.button("Create Session", width="stretch"):
+            created = store.create_session(new_title or None)
+            st.session_state["active_session_id"] = created["session_id"]
+            st.rerun()
+
+        current = store.get_session(selected_id)
+        rename_val = st.text_input("Rename active session", value=current["title"])
+        if st.button("Save Title", width="stretch"):
+            store.rename_session(selected_id, rename_val)
+            st.rerun()
+
+        confirm_del = st.checkbox("Confirm permanent deletion", key="confirm_delete_session")
+        if st.button("Delete Session", type="secondary", disabled=not confirm_del, width="stretch"):
+            store.delete_session(selected_id)
+            st.session_state.pop("active_session_id", None)
+            st.session_state["confirm_delete_session"] = False
+            st.rerun()
+
+    st.sidebar.divider()
     st.sidebar.header("Temporal GraphRAG Controls")
     api_url = st.sidebar.text_input("FastAPI Base URL", value=DEFAULT_API_URL).rstrip("/")
     use_api = st.sidebar.toggle("Use FastAPI Backend", value=True)
@@ -54,7 +117,7 @@ def _render_sidebar() -> dict[str, Any]:
         beta_graph = st.slider("Graph (beta)", 0.0, 1.0, 0.30, 0.05)
         gamma_temporal = st.slider("Temporal Decay (gamma)", 0.0, 1.0, 0.20, 0.05)
 
-    return {
+    return selected_id, {
         "api_url": api_url,
         "use_api": use_api,
         "reference_year": float(reference_year),
@@ -65,8 +128,135 @@ def _render_sidebar() -> dict[str, Any]:
     }
 
 
+def _render_documents_panel(store: SessionStore, session_id: str) -> None:
+    st.subheader("Session Documents (Upload, Disk, or Web)")
+    col_up, col_disk, col_web = st.columns(3)
+
+    with col_up:
+        uploaded = st.file_uploader("Upload PDF", type=["pdf"], key=f"upload_{session_id}")
+        if uploaded is not None and st.button("Ingest Upload", key=f"btn_up_{session_id}", width="stretch"):
+            res = ingest_uploaded_pdf(store, session_id, uploaded.name, uploaded.getvalue())
+            st.success(f"Indexed {res['filename']} ({res['chunks_indexed']} chunks)")
+            st.rerun()
+
+    with col_disk:
+        disk_path = st.text_input("Local PDF Path", placeholder=r"E:\papers\paper.pdf", key=f"disk_{session_id}")
+        if st.button("Load from Disk", key=f"btn_disk_{session_id}", width="stretch"):
+            try:
+                res = ingest_disk_pdf(store, session_id, disk_path)
+                st.success(f"Loaded {res['filename']} ({res['chunks_indexed']} chunks)")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+    with col_web:
+        web_url = st.text_input("PDF or arXiv URL", placeholder="https://arxiv.org/abs/2510.23642", key=f"web_{session_id}")
+        if st.button("Load from Web", key=f"btn_web_{session_id}", width="stretch"):
+            try:
+                res = ingest_web_pdf(store, session_id, web_url)
+                st.success(f"Fetched {res['filename']} ({res['chunks_indexed']} chunks)")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+    docs = store.list_documents(session_id)
+    if docs:
+        st.dataframe(
+            [
+                {
+                    "doc_id": d["doc_id"],
+                    "filename": d["filename"],
+                    "source_type": d["source_type"],
+                    "source_ref": d["source_ref"],
+                    "added_at": d["added_at"],
+                }
+                for d in docs
+            ],
+            width="stretch",
+        )
+    else:
+        st.info("No PDFs in this session yet. Upload one, load from disk, or fetch a URL.")
+
+
+def _render_chat_tab(store: SessionStore, session_id: str) -> None:
+    _render_documents_panel(store, session_id)
+    st.divider()
+
+    messages = store.get_messages(session_id)
+    for msg in messages:
+        prefix = " *(BTW)* " if msg.get("mode") == "btw" else ""
+        with st.chat_message(msg["role"]):
+            if prefix:
+                st.caption("Side question (BTW)")
+            st.markdown(msg["content"])
+
+    mode = st.radio("Prompt mode", ["Chat (LangGraph)", "BTW (Quick side question)"], horizontal=True)
+    prompt = st.chat_input("Ask about this session's papers or verify a claim...")
+    if prompt:
+        store.append_message(session_id, "user", prompt, mode="btw" if mode.startswith("BTW") else "chat")
+        if mode.startswith("BTW"):
+            docs = store.list_documents(session_id)
+            ctx = "\n".join(d["filename"] for d in docs)
+            reply = handle_btw_question(prompt, context=ctx)
+            store.append_message(session_id, "assistant", str(reply), mode="btw")
+        else:
+            graph = get_rag_graph()
+            config = {"configurable": {"thread_id": session_id}}
+            result = graph.invoke(
+                {
+                    "messages": [{"role": "user", "content": prompt}],
+                    "session_id": session_id,
+                    "query": prompt,
+                },
+                config=config,
+            )
+            answer = result.get("answer") or "No answer generated."
+            store.append_message(session_id, "assistant", answer, mode="chat")
+        st.rerun()
+
+
+def _render_summary_evolution_tab(store: SessionStore, session_id: str, reference_year: float) -> None:
+    docs = store.list_documents(session_id)
+    doc_options = {"All session papers": None} | {f"{d['filename']} ({d['doc_id']})": d["doc_id"] for d in docs}
+    selected_label = st.selectbox("Target paper for summary", list(doc_options.keys()))
+
+    col_s, col_e = st.columns(2)
+    with col_s:
+        if st.button("Generate Paper Summary", type="primary", width="stretch"):
+            with st.spinner("Summarizing session paper(s)..."):
+                summary = summarize_session_papers(store, session_id, doc_id=doc_options[selected_label])
+            st.session_state[f"summary_{session_id}"] = summary
+
+    if st.session_state.get(f"summary_{session_id}"):
+        st.markdown("### Paper Summary")
+        st.markdown(st.session_state[f"summary_{session_id}"])
+
+    st.divider()
+    st.markdown("### Recent Updates & Research Advancements")
+    topic_override = st.text_input(
+        "Topic override (optional; defaults to this session's papers)",
+        key=f"topic_{session_id}",
+    )
+    if st.button("Analyze Recent Advancements", width="stretch"):
+        with st.spinner("Synthesizing Neo4j temporal graph + recent literature..."):
+            adv = synthesize_recent_advancements(
+                store,
+                session_id,
+                topic_override=topic_override or None,
+                reference_year=reference_year,
+            )
+        st.session_state[f"adv_{session_id}"] = adv
+
+    adv = st.session_state.get(f"adv_{session_id}")
+    if adv:
+        st.caption(f"Neo4j connected: {adv.get('neo4j_connected')} | Topic: {adv.get('topic')}")
+        st.markdown(adv.get("report", ""))
+        if adv.get("web_sources"):
+            with st.expander("Web & arXiv Sources"):
+                st.json(adv["web_sources"])
+
+
 def _render_health_panel(api_url: str, use_api: bool) -> None:
-    """Display FastAPI health/capability diagnostics or local bridge fallback."""
     if use_api:
         try:
             health = _http_json("GET", f"{api_url}/health")
@@ -89,7 +279,6 @@ def _render_health_panel(api_url: str, use_api: bool) -> None:
 
 
 def _render_temporal_tab(cfg: dict[str, Any]) -> None:
-    """Render the interactive Temporal GraphRAG query and Neo4j neighbor tab."""
     st.subheader("Temporal Hybrid GraphRAG Query & Evolution")
     _render_health_panel(cfg["api_url"], cfg["use_api"])
 
@@ -199,19 +388,23 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    """Entrypoint for running the upgraded papeer Streamlit dashboard."""
-    st.set_page_config(
-        page_title="Papeer — Temporal Hybrid GraphRAG",
-        layout="wide",
-    )
+    st.set_page_config(page_title="Papeer — Temporal Hybrid GraphRAG", layout="wide")
     st.title("Papeer — Temporal Hybrid GraphRAG Workbench")
-    st.caption(
-        "Bridges your existing `graph_rag_2` workspace with `temporal_graphrag` retrieval, "
-        "Neo4j temporal graphs, and FastAPI endpoints."
+
+    store = get_store()
+    session_id, cfg = _render_sidebar(store)
+    session_meta = store.get_session(session_id)
+    st.caption(f"Active session: **{session_meta['title']}** (`{session_id}`)")
+
+    tab_chat, tab_summary, tab_temporal, tab_artifacts = st.tabs(
+        ["Session Chat & PDFs", "Summary & Advancements", "Temporal GraphRAG", "Workspace Artifacts"]
     )
 
-    cfg = _render_sidebar()
-    tab_temporal, tab_artifacts = st.tabs(["Temporal GraphRAG", "Workspace Artifacts"])
+    with tab_chat:
+        _render_chat_tab(store, session_id)
+
+    with tab_summary:
+        _render_summary_evolution_tab(store, session_id, cfg["reference_year"])
 
     with tab_temporal:
         _render_temporal_tab(cfg)
