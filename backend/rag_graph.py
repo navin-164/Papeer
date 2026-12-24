@@ -21,6 +21,8 @@ from tavily import TavilyClient
 from backend.models import ClaimVerificationResult, RelevancyDecision, RouterDecision
 from backend.vector_store import search as vs_search
 
+from backend.rag_graph_integration import augment_rag_state
+
 load_dotenv()
 
 llm = ChatGroq(
@@ -335,10 +337,24 @@ def generate_answer_node(state: RAGState) -> dict:
             )
         else:
             docs = state.get("retrieved_docs") or []
-            if not docs:
+            temporal_aug = augment_rag_state(
+                {
+                    "query": query,
+                    "retrieved_docs": docs,
+                },
+                top_k=5,
+            )
+            temporal_context = (temporal_aug.get("temporal_context") or "").strip()
+
+            if not docs and not temporal_context:
                 answer = "I don't know the answer."
             else:
-                context = "\n\n---\n\n".join(doc.page_content for doc in docs)
+                context_parts = []
+                if docs:
+                    context_parts.append("\n\n---\n\n".join(doc.page_content for doc in docs))
+                if temporal_context:
+                    context_parts.append(f"Temporal GraphRAG Evidence:\n{temporal_context}")
+                context = "\n\n===\n\n".join(context_parts)
                 prompt = f"Answer the question using this context:\n\n{context}\n\nQuestion: {query}"
                 answer = llm.invoke([{"role": "user", "content": prompt}]).content
 
@@ -373,7 +389,6 @@ def generate_answer_node(state: RAGState) -> dict:
         answer = llm.invoke([{"role": "user", "content": prompt}]).content
 
     return {"answer": answer, "messages": [AIMessage(content=answer)]}
-
 
 # ── Graph ─────────────────────────────────────────────────────────────────────
 
