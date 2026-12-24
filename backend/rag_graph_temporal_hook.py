@@ -21,6 +21,17 @@ from backend.temporal_graphrag_bridge import (
     TemporalGraphRAGBridge,
 )
 
+from pathlib import Path
+from dotenv import load_dotenv
+
+def load_project_env(project_root: Path) -> None:
+    candidates = [
+        project_root / ".env"
+    ]
+    for env_path in candidates:
+        if env_path.exists():
+            load_dotenv(dotenv_path=env_path, override=False)
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +48,7 @@ class TemporalContextBundle:
 
 def build_default_bridge(project_root: Path | None = None) -> TemporalGraphRAGBridge:
     """Construct a `TemporalGraphRAGBridge` using environment overrides if set."""
+    load_project_env(project_root)
     root = (project_root or Path(__file__).resolve().parent.parent).resolve()
     cfg = BridgeConfig.from_project_root(root)
 

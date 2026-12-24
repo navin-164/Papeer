@@ -1,29 +1,24 @@
-"""Bridge module integrating temporal_graphrag retrieval and graph modules into papeer/graph_rag_2.
-
-This file provides a single, safe adapter layer for `backend/` in `graph_rag_2` so that
-existing Streamlit/LangGraph callers can progressively use `temporal_graphrag`'s
-Neo4j knowledge graph client, vector/graph/temporal retrievers, and hybrid scorer
-without breaking when optional packages or a local Neo4j instance are unavailable.
-"""
+"""Self-contained Temporal Hybrid GraphRAG bridge inside `graph_rag_2`."""
 
 from __future__ import annotations
 
-import inspect
-import importlib
-import logging
 import math
-import sys
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from dotenv import load_dotenv
+
+try:
+    from neo4j import GraphDatabase
+except Exception:  # pragma: no cover
+    GraphDatabase = None  # type: ignore[assignment]
 
 
-@dataclass(slots=True)
+@dataclass
 class RetrievalHit:
-    """Normalized retrieval record returned by the hybrid bridge."""
-
     doc_id: str
     content: str
     source: str
@@ -32,187 +27,287 @@ class RetrievalHit:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(slots=True)
-class BridgeConfig:
-    """Runtime configuration for locating and loading temporal_graphrag."""
+@dataclass
+class TemporalContextBundle:
+    query: str
+    hits: list[RetrievalHit]
+    formatted_context: str
+    neo4j_connected: bool
+    elapsed_ms: float = 0.0
 
-    temporal_root: Path
-    vector_index_dir: Path
-    neo4j_uri: str = "bolt://localhost:7687"
-    neo4j_user: str = "neo4j"
+
+def load_graph_rag_env(project_root: Path | None = None) -> None:
+    """Load `.env` from `graph_rag_2` without overriding explicit process vars."""
+    root = project_root or Path(__file__).resolve().parents[1]
+    env_file = root / ".env"
+    if env_file.exists():
+        load_dotenv(dotenv_path=env_file, override=False)
+
+
+@dataclass
+class BridgeConfig:
+    project_root: Path
+    neo4j_uri: str = ""
+    neo4j_username: str = "neo4j"
     neo4j_password: str = ""
-    temporal_decay_lambda: float = 0.05
+    neo4j_database: str | None = None
     alpha_vector: float = 0.50
     beta_graph: float = 0.30
     gamma_temporal: float = 0.20
+    decay_lambda: float = 0.15
+    temporal_root: Path | None = None
+    vector_index_dir: Path | None = None
+
+    @property
+    def neo4j_user(self) -> str:
+        return self.neo4j_username
+
+    @neo4j_user.setter
+    def neo4j_user(self, value: str) -> None:
+        self.neo4j_username = value
 
     @classmethod
-    def from_project_root(cls, project_root: Path | None = None) -> BridgeConfig:
-        """Infer default paths relative to graph_rag_2 (`E:\\...\\Project Phase 2\\graph_rag_2`)."""
-        root = (project_root or Path(__file__).resolve().parent.parent).resolve()
-        sibling_temporal = root.parent / "temporal_graphrag"
-        nested_temporal = root / "src" / "temporal_graphrag"
+    def from_project_root(cls, project_root: Path | str | None = None) -> "BridgeConfig":
+        root = Path(project_root or Path(__file__).resolve().parents[1]).resolve()
+        load_graph_rag_env(root)
 
-        temporal_root = sibling_temporal if sibling_temporal.exists() else nested_temporal
-        vector_index_dir = (
-            temporal_root / "vector_index"
-            if (temporal_root / "vector_index").exists()
-            else root / "vector_index"
-        )
+        def _float_env(name: str, default: float) -> float:
+            raw = os.getenv(name)
+            if raw is None or not raw.strip():
+                return default
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+
+        vector_dir_raw = (os.getenv("VECTOR_INDEX_DIR") or "").strip()
+        temporal_root_raw = (os.getenv("TEMPORAL_GRAPHRAG_ROOT") or "").strip()
+
         return cls(
-            temporal_root=temporal_root,
-            vector_index_dir=vector_index_dir,
+            project_root=root,
+            neo4j_uri=(os.getenv("NEO4J_URI") or "").strip(),
+            neo4j_username=(
+                os.getenv("NEO4J_USERNAME")
+                or os.getenv("NEO4J_USER")
+                or "neo4j"
+            ).strip(),
+            neo4j_password=os.getenv("NEO4J_PASSWORD") or "",
+            neo4j_database=(os.getenv("NEO4J_DATABASE") or "").strip() or None,
+            alpha_vector=_float_env("BRIDGE_ALPHA_VECTOR", 0.50),
+            beta_graph=_float_env("BRIDGE_BETA_GRAPH", 0.30),
+            gamma_temporal=_float_env("BRIDGE_GAMMA_TEMPORAL", 0.20),
+            decay_lambda=_float_env("BRIDGE_DECAY_LAMBDA", 0.15),
+            temporal_root=Path(temporal_root_raw) if temporal_root_raw else None,
+            vector_index_dir=Path(vector_dir_raw) if vector_dir_raw else None,
         )
 
 
 class TemporalGraphRAGBridge:
-    """Adapter exposing temporal_graphrag graph & hybrid retrieval to graph_rag_2."""
+    """Native Neo4j + temporal hybrid scorer for `graph_rag_2`."""
 
-    def __init__(self, config: BridgeConfig | None = None) -> None:
-        self.config = config or BridgeConfig.from_project_root()
-        self._neo4j_client: Any = None
-        self._hybrid_scorer: Any = None
-        self._loaded_modules: dict[str, Any] = {}
-        self._ensure_import_path()
+    def __init__(
+        self,
+        project_root: Path | BridgeConfig | None = None,
+        uri: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        database: str | None = None,
+        config: BridgeConfig | None = None,
+    ) -> None:
+        if isinstance(project_root, BridgeConfig) and config is None:
+            config = project_root
+            project_root = None
 
-    def _ensure_import_path(self) -> None:
-        """Add temporal_graphrag `src/` (or repo root) to `sys.path` if present."""
-        candidates = [
-            self.config.temporal_root / "src",
-            self.config.temporal_root,
-        ]
-        for path in candidates:
-            if path.exists():
-                path_str = str(path.resolve())
-                if path_str not in sys.path:
-                    sys.path.insert(0, path_str)
+        self.config = config
+        root = (
+            (config.project_root if config else None)
+            or project_root
+            or Path(__file__).resolve().parents[1]
+        )
+        self.project_root = Path(root)
+        load_graph_rag_env(self.project_root)
 
-    def try_import(self, module_name: str) -> Any | None:
-        """Safely import a temporal_graphrag submodule and cache the result."""
-        if module_name in self._loaded_modules:
-            return self._loaded_modules[module_name]
-        try:
-            module = importlib.import_module(module_name)
-            self._loaded_modules[module_name] = module
-            return module
-        except Exception as exc:  # pragma: no cover - defensive fallback for Python 3.14
-            logger.debug("Optional module '%s' unavailable: %s", module_name, exc)
-            self._loaded_modules[module_name] = None
-            return None
+        self.uri = (
+            uri
+            or (config.neo4j_uri if config else None)
+            or os.getenv("NEO4J_URI")
+            or ""
+        ).strip()
+        self.username = (
+            username
+            or (config.neo4j_username if config else None)
+            or os.getenv("NEO4J_USERNAME")
+            or os.getenv("NEO4J_USER")
+            or ""
+        ).strip()
+        self.password = (
+            password
+            if password is not None
+            else (config.neo4j_password if config else None)
+            or os.getenv("NEO4J_PASSWORD")
+            or ""
+        )
+        self.database = (
+            database
+            or (config.neo4j_database if config else None)
+            or os.getenv("NEO4J_DATABASE")
+            or ""
+        ).strip() or None
 
+        self._driver: Any = None
+        self.neo4j_connected: bool = False
+        self.last_error: str | None = None
+        
     def capabilities(self) -> dict[str, bool]:
-        """Report which temporal_graphrag subsystems are importable in .venv-2."""
-        targets = {
-            "neo4j_client": "temporal_graphrag.knowledge_graph.neo4j_client",
-            "graph_builder": "temporal_graphrag.knowledge_graph.graph_builder",
-            "vector_retriever": "temporal_graphrag.retrieval.vector_retriever",
-            "graph_retriever": "temporal_graphrag.retrieval.graph_retriever",
-            "temporal_retriever": "temporal_graphrag.retrieval.temporal_retriever",
-            "hybrid_scorer": "temporal_graphrag.retrieval.hybrid_scorer",
-            "reranker": "temporal_graphrag.retrieval.reranker",
+        return {
+            "neo4j_driver": GraphDatabase is not None,
+            "neo4j_connected": self.neo4j_connected,
+            "temporal_scorer": True,
+            "hybrid_fusion": True,
+            "neighbor_probe": True,
         }
-        return {name: self.try_import(mod) is not None for name, mod in targets.items()}
 
     def connect_neo4j(self) -> bool:
-        """Attempt to instantiate Neo4jClient if credentials and driver are available."""
-        if not self.config.neo4j_password:
-            logger.info("NEO4J_PASSWORD not set; skipping Neo4j connection.")
+        if GraphDatabase is None:
+            self.last_error = "neo4j driver not installed"
+            self.neo4j_connected = False
+            return False
+        if not self.uri or not self.username:
+            self.last_error = "NEO4J_URI or NEO4J_USERNAME missing"
+            self.neo4j_connected = False
             return False
 
-        mod = self.try_import("temporal_graphrag.knowledge_graph.neo4j_client")
-        client_cls = getattr(mod, "Neo4jClient", None) if mod else None
-        if client_cls is None:
-            return False
-
+        self.close()
         try:
-            import inspect
-
-            sig = inspect.signature(client_cls.__init__)
-            params = sig.parameters
-
-            if hasattr(client_cls, "from_env") and len(params) <= 1:
-                self._neo4j_client = client_cls.from_env()
-            elif "config" in params:
-                self._neo4j_client = client_cls(config=self.config)
-            else:
-                kwargs: dict[str, Any] = {}
-                if "uri" in params:
-                    kwargs["uri"] = self.config.neo4j_uri
-                if "username" in params:
-                    kwargs["username"] = self.config.neo4j_user
-                elif "user" in params:
-                    kwargs["user"] = self.config.neo4j_user
-                if "password" in params:
-                    kwargs["password"] = self.config.neo4j_password
-                self._neo4j_client = client_cls(**kwargs)
-
+            driver = GraphDatabase.driver(self.uri, auth=(self.username, self.password))
+            driver.verify_connectivity()
+            self._driver = driver
+            self.neo4j_connected = True
+            self.last_error = None
             return True
         except Exception as exc:
-            logger.warning("Failed to initialize Neo4jClient: %s", exc)
-            self._neo4j_client = None
+            self._driver = None
+            self.neo4j_connected = False
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return False
 
     def close(self) -> None:
-        """Close any active Neo4j client cleanly."""
-        if self._neo4j_client is not None and hasattr(self._neo4j_client, "close"):
+        if self._driver is not None:
             try:
-                self._neo4j_client.close()
-            except Exception as exc:
-                logger.debug("Error closing Neo4j client: %s", exc)
-            finally:
-                self._neo4j_client = None
+                self._driver.close()
+            except Exception:
+                pass
+            self._driver = None
+        self.neo4j_connected = False
 
-    def score_hybrid(
+    def get_neighbors(self, doc_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        if not self.neo4j_connected and not self.connect_neo4j():
+            return []
+        cypher = """
+        MATCH (n)-[r]-(m)
+        WHERE n.doc_id = $doc_id OR n.arxiv_id = $doc_id OR n.id = $doc_id
+        RETURN type(r) AS rel_type,
+               coalesce(m.doc_id, m.arxiv_id, m.id, elementId(m)) AS neighbor_id,
+               coalesce(m.title, '') AS title,
+               m.year AS year
+        LIMIT $limit
+        """
+        session_kwargs = {"database": self.database} if self.database else {}
+        with self._driver.session(**session_kwargs) as session:
+            records = session.run(cypher, doc_id=doc_id, limit=int(limit))
+            return [dict(record) for record in records]
+
+    def fuse_and_rank(
         self,
-        vector_hits: list[RetrievalHit],
+        query: str,
+        seed_hits: list[RetrievalHit] | None = None,
         graph_hits: list[RetrievalHit] | None = None,
         reference_year: float = 2026.0,
         top_k: int = 8,
-    ) -> list[RetrievalHit]:
-        """Fuse vector, graph, and temporal-decay scores into a ranked list."""
-        graph_hits = graph_hits or []
-        merged: dict[str, RetrievalHit] = {}
+        alpha_vector: float | None = None,
+        beta_graph: float | None = None,
+        gamma_temporal: float | None = None,
+        decay_lambda: float | None = None,
+        connect_if_needed: bool = True,
+    ) -> TemporalContextBundle:
+        t0 = time.perf_counter()
+        if connect_if_needed and not self.neo4j_connected:
+            self.connect_neo4j()
 
-        graph_map = {hit.doc_id: hit for hit in graph_hits}
+        alpha = (
+            alpha_vector
+            if alpha_vector is not None
+            else (self.config.alpha_vector if self.config else 0.50)
+        )
+        beta = (
+            beta_graph
+            if beta_graph is not None
+            else (self.config.beta_graph if self.config else 0.30)
+        )
+        gamma = (
+            gamma_temporal
+            if gamma_temporal is not None
+            else (self.config.gamma_temporal if self.config else 0.20)
+        )
+        decay = (
+            decay_lambda
+            if decay_lambda is not None
+            else (self.config.decay_lambda if self.config else 0.15)
+        )
 
-        for hit in vector_hits:
-            g_hit = graph_map.get(hit.doc_id)
-            g_score = g_hit.score if g_hit else 0.0
-
-            temporal_score = 1.0
-            if hit.timestamp is not None:
-                age = max(0.0, reference_year - hit.timestamp)
-                temporal_score = math.exp(-self.config.temporal_decay_lambda * age)
-
-            fused = (
-                self.config.alpha_vector * hit.score
-                + self.config.beta_graph * g_score
-                + self.config.gamma_temporal * temporal_score
+        merged: dict[str, dict[str, float | RetrievalHit]] = {}
+        for hit in seed_hits or []:
+            entry = merged.setdefault(
+                hit.doc_id, {"vec": 0.0, "graph": 0.0, "hit": hit}
             )
-            merged[hit.doc_id] = RetrievalHit(
-                doc_id=hit.doc_id,
-                content=hit.content,
-                source=f"{hit.source}+graph+temporal" if g_hit else f"{hit.source}+temporal",
-                score=fused,
-                timestamp=hit.timestamp,
-                metadata={
-                    **hit.metadata,
-                    "vector_score": hit.score,
-                    "graph_score": g_score,
-                    "temporal_score": temporal_score,
-                },
-            )
+            entry["vec"] = max(float(entry["vec"]), float(hit.score))
 
-        for doc_id, g_hit in graph_map.items():
-            if doc_id not in merged:
-                merged[doc_id] = RetrievalHit(
-                    doc_id=g_hit.doc_id,
-                    content=g_hit.content,
-                    source=f"{g_hit.source}+graph",
-                    score=self.config.beta_graph * g_hit.score,
-                    timestamp=g_hit.timestamp,
-                    metadata={**g_hit.metadata, "graph_only": True},
+        for hit in graph_hits or []:
+            entry = merged.setdefault(
+                hit.doc_id, {"vec": 0.0, "graph": 0.0, "hit": hit}
+            )
+            entry["graph"] = max(float(entry["graph"]), float(hit.score))
+
+        ranked: list[RetrievalHit] = []
+        for entry in merged.values():
+            base_hit: RetrievalHit = entry["hit"]  # type: ignore[assignment]
+            vec_s = float(entry["vec"])
+            graph_s = float(entry["graph"])
+            if base_hit.timestamp is not None:
+                age = max(0.0, float(reference_year) - float(base_hit.timestamp))
+                temp_s = math.exp(-decay * age)
+            else:
+                temp_s = 0.5
+
+            fused = alpha * vec_s + beta * graph_s + gamma * temp_s
+            ranked.append(
+                RetrievalHit(
+                    doc_id=base_hit.doc_id,
+                    content=base_hit.content,
+                    source=base_hit.source,
+                    score=fused,
+                    timestamp=base_hit.timestamp,
+                    metadata={
+                        **(base_hit.metadata or {}),
+                        "vec_score": round(vec_s, 4),
+                        "graph_score": round(graph_s, 4),
+                        "temporal_score": round(temp_s, 4),
+                    },
                 )
+            )
 
-        ranked = sorted(merged.values(), key=lambda item: item.score, reverse=True)
-        return ranked[:top_k]
+        ranked.sort(key=lambda h: h.score, reverse=True)
+        top_hits = ranked[: max(1, int(top_k))]
+
+        formatted = "\n".join(
+            f"[{i + 1}] ({h.doc_id}, source={h.source}, year={h.timestamp}, score={h.score:.4f}) {h.content}"
+            for i, h in enumerate(top_hits)
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return TemporalContextBundle(
+            query=query,
+            hits=top_hits,
+            formatted_context=formatted,
+            neo4j_connected=self.neo4j_connected,
+            elapsed_ms=elapsed_ms,
+        )

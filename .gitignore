@@ -238,3 +238,7 @@ embedding_cache/
 
 # deep eval
 .deepeval/
+
+checkpoints.db
+data/
+eval_bridge_summary.json

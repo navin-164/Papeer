@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+from dotenv import load_dotenv
 
 import streamlit as st
 
@@ -17,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+load_dotenv(PROJECT_ROOT)
 from backend.btw_handler import handle_btw_question  # noqa: E402
 from backend.paper_ingestion import (  # noqa: E402
     ingest_disk_pdf,

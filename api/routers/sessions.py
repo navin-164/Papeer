@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
 
 from backend.paper_ingestion import (
     ingest_disk_pdf,
@@ -19,6 +20,7 @@ from backend.paper_ingestion import (
 from backend.session_store import SessionStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT)
 STORE = SessionStore(
     db_path=Path(os.getenv("SESSIONS_DB_PATH", PROJECT_ROOT / "data" / "sessions.db")),
     data_dir=Path(os.getenv("SESSIONS_DATA_DIR", PROJECT_ROOT / "data" / "sessions")),
