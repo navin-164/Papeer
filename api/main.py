@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from api.routers.query import router as query_router 
+from api.routers.sessions import router as sessions_router
 
 from backend.temporal_graphrag_bridge import (
     BridgeConfig,
@@ -113,6 +114,7 @@ app = FastAPI(
 )
 
 app.include_router(query_router)
+app.include_router(sessions_router)
 
 app.add_middleware(
     CORSMiddleware,
