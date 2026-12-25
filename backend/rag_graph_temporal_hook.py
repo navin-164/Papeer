@@ -24,10 +24,9 @@ from backend.temporal_graphrag_bridge import (
 from pathlib import Path
 from dotenv import load_dotenv
 
-def load_project_env(project_root: Path) -> None:
-    candidates = [
-        project_root / ".env"
-    ]
+def load_project_env(project_root: Path | None = None) -> None:
+    root = Path(project_root or Path(__file__).resolve().parents[1]).resolve()
+    candidates = [root / ".env"]
     for env_path in candidates:
         if env_path.exists():
             load_dotenv(dotenv_path=env_path, override=False)

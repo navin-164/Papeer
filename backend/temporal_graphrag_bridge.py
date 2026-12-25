@@ -46,7 +46,7 @@ def load_graph_rag_env(project_root: Path | None = None) -> None:
 
 @dataclass
 class BridgeConfig:
-    project_root: Path
+    project_root: Path = field(default_factory=lambda: Path(__file__).resolve().parents[1])
     neo4j_uri: str = ""
     neo4j_username: str = "neo4j"
     neo4j_password: str = ""
@@ -55,8 +55,20 @@ class BridgeConfig:
     beta_graph: float = 0.30
     gamma_temporal: float = 0.20
     decay_lambda: float = 0.15
+    temporal_decay_lambda: float | None = None
     temporal_root: Path | None = None
     vector_index_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        self.project_root = Path(self.project_root).resolve()
+        if self.temporal_decay_lambda is not None:
+            self.decay_lambda = float(self.temporal_decay_lambda)
+        else:
+            self.temporal_decay_lambda = float(self.decay_lambda)
+        if self.temporal_root is not None:
+            self.temporal_root = Path(self.temporal_root).resolve()
+        if self.vector_index_dir is not None:
+            self.vector_index_dir = Path(self.vector_index_dir).resolve()
 
     @property
     def neo4j_user(self) -> str:
@@ -83,6 +95,21 @@ class BridgeConfig:
         vector_dir_raw = (os.getenv("VECTOR_INDEX_DIR") or "").strip()
         temporal_root_raw = (os.getenv("TEMPORAL_GRAPHRAG_ROOT") or "").strip()
 
+        if temporal_root_raw:
+            temporal_root: Path | None = Path(temporal_root_raw).resolve()
+        else:
+            sibling = root.parent / "temporal_graphrag"
+            temporal_root = sibling.resolve() if sibling.is_dir() else None
+
+        if vector_dir_raw:
+            vector_index_dir: Path | None = Path(vector_dir_raw).resolve()
+        elif temporal_root is not None and (temporal_root / "vector_index").is_dir():
+            vector_index_dir = (temporal_root / "vector_index").resolve()
+        else:
+            vector_index_dir = None
+
+        decay = _float_env("BRIDGE_DECAY_LAMBDA", 0.15)
+
         return cls(
             project_root=root,
             neo4j_uri=(os.getenv("NEO4J_URI") or "").strip(),
@@ -96,9 +123,10 @@ class BridgeConfig:
             alpha_vector=_float_env("BRIDGE_ALPHA_VECTOR", 0.50),
             beta_graph=_float_env("BRIDGE_BETA_GRAPH", 0.30),
             gamma_temporal=_float_env("BRIDGE_GAMMA_TEMPORAL", 0.20),
-            decay_lambda=_float_env("BRIDGE_DECAY_LAMBDA", 0.15),
-            temporal_root=Path(temporal_root_raw) if temporal_root_raw else None,
-            vector_index_dir=Path(vector_dir_raw) if vector_dir_raw else None,
+            decay_lambda=decay,
+            temporal_decay_lambda=decay,
+            temporal_root=temporal_root,
+            vector_index_dir=vector_index_dir,
         )
 
 
@@ -311,3 +339,33 @@ class TemporalGraphRAGBridge:
             neo4j_connected=self.neo4j_connected,
             elapsed_ms=elapsed_ms,
         )
+        
+    def score_hybrid(
+        self,
+        vector_hits: list[RetrievalHit] | None = None,
+        graph_hits: list[RetrievalHit] | None = None,
+        seed_hits: list[RetrievalHit] | None = None,
+        query: str = "",
+        reference_year: float = 2026.0,
+        top_k: int = 8,
+        alpha_vector: float | None = None,
+        beta_graph: float | None = None,
+        gamma_temporal: float | None = None,
+        decay_lambda: float | None = None,
+        connect_if_needed: bool = False,
+        **_: Any,
+    ) -> list[RetrievalHit]:
+        combined_seeds = list(seed_hits or []) + list(vector_hits or [])
+        bundle = self.fuse_and_rank(
+            query=query,
+            seed_hits=combined_seeds,
+            graph_hits=graph_hits,
+            reference_year=reference_year,
+            top_k=top_k,
+            alpha_vector=alpha_vector,
+            beta_graph=beta_graph,
+            gamma_temporal=gamma_temporal,
+            decay_lambda=decay_lambda,
+            connect_if_needed=connect_if_needed,
+        )
+        return bundle.hits
