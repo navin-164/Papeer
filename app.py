@@ -10,15 +10,20 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
-from dotenv import load_dotenv
 
 import streamlit as st
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv(PROJECT_ROOT)
+ENV_FILE = PROJECT_ROOT / ".env"
+if ENV_FILE.exists():
+    load_dotenv(dotenv_path=ENV_FILE, override=False)
+else:
+    load_dotenv(override=False)
+
 from backend.btw_handler import handle_btw_question  # noqa: E402
 from backend.paper_ingestion import (  # noqa: E402
     ingest_disk_pdf,
@@ -258,6 +263,16 @@ def _render_summary_evolution_tab(store: SessionStore, session_id: str, referenc
                 st.json(adv["web_sources"])
 
 
+def _get_live_bridge() -> Any:
+    bridge = st.session_state.get("neo4j_bridge")
+    if bridge is None:
+        bridge = build_default_bridge(PROJECT_ROOT)
+        st.session_state["neo4j_bridge"] = bridge
+    if not getattr(bridge, "neo4j_connected", False):
+        bridge.connect_neo4j()
+    return bridge
+
+
 def _render_health_panel(api_url: str, use_api: bool) -> None:
     if use_api:
         try:
@@ -271,13 +286,12 @@ def _render_health_panel(api_url: str, use_api: bool) -> None:
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             st.warning(f"FastAPI unreachable ({exc}); showing local bridge capabilities.")
 
-    bridge = build_default_bridge(PROJECT_ROOT)
-    try:
-        neo4j_ok = bridge.connect_neo4j()
-        st.metric("Neo4j Connected (Local)", "Yes" if neo4j_ok else "No")
-        st.json(bridge.capabilities())
-    finally:
-        bridge.close()
+    bridge = _get_live_bridge()
+    neo4j_ok = bool(getattr(bridge, "neo4j_connected", False))
+    st.metric("Neo4j Connected (Local)", "Yes" if neo4j_ok else "No")
+    if getattr(bridge, "last_error", None):
+        st.caption(f"Neo4j error: `{bridge.last_error}`")
+    st.json(bridge.capabilities())
 
 
 def _render_temporal_tab(cfg: dict[str, Any]) -> None:
@@ -375,18 +389,45 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
     st.divider()
     st.subheader("Neo4j Citation / Neighbor Probe")
     doc_id = st.text_input("Paper / arXiv ID", value="2510.23642")
-    if st.button("Inspect Neighbors"):
-        if not cfg["use_api"]:
-            st.info("Enable 'Use FastAPI Backend' to probe `/api/v1/graph/neighbors`.")
-            return
-        try:
-            neighbor_resp = _http_json(
-                "GET",
-                f"{cfg['api_url']}/api/v1/graph/neighbors?doc_id={urllib.parse.quote(doc_id)}&limit=10",
-            )
-            st.json(neighbor_resp)
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-            st.error(f"Neighbor probe failed: {exc}")
+
+    col_probe, col_reconn = st.columns([3, 1])
+    with col_reconn:
+        if st.button("Reconnect Neo4j", width="stretch"):
+            st.session_state.pop("neo4j_bridge", None)
+            bridge = _get_live_bridge()
+            st.toast("Neo4j reconnected." if bridge.neo4j_connected else f"Neo4j error: {bridge.last_error}")
+
+    with col_probe:
+        probe_clicked = st.button("Inspect Neighbors", width="stretch")
+
+    if probe_clicked:
+        target_id = doc_id.strip()
+        if cfg["use_api"]:
+            try:
+                neighbor_resp = _http_json(
+                    "GET",
+                    f"{cfg['api_url']}/api/v1/graph/neighbors?doc_id={urllib.parse.quote(target_id)}&limit=10",
+                )
+                if neighbor_resp.get("neo4j_connected"):
+                    st.json(neighbor_resp)
+                    return
+                st.warning("FastAPI returned neo4j_connected=false; retrying with local Neo4j bridge.")
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                st.warning(f"API neighbor probe failed ({exc}); using local Neo4j bridge.")
+
+        bridge = _get_live_bridge()
+        neighbors = bridge.get_neighbors(target_id, limit=10) if bridge.neo4j_connected else []
+        payload = {
+            "doc_id": target_id,
+            "neo4j_connected": bool(bridge.neo4j_connected),
+            "neighbors": neighbors,
+            "note": (
+                "Connected via local Streamlit Neo4j bridge."
+                if bridge.neo4j_connected
+                else f"Neo4j client not connected: {getattr(bridge, 'last_error', None) or 'unknown error'}"
+            ),
+        }
+        st.json(payload)
 
 
 def main() -> None:
