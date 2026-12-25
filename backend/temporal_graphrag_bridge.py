@@ -228,21 +228,50 @@ class TemporalGraphRAGBridge:
             self._driver = None
         self.neo4j_connected = False
 
-    def get_neighbors(self, doc_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    def get_neighbors(
+        self,
+        doc_id: str,
+        limit: int = 10,
+        rel_types: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.neo4j_connected and not self.connect_neo4j():
             return []
-        cypher = """
-        MATCH (n)-[r]-(m)
-        WHERE n.doc_id = $doc_id OR n.arxiv_id = $doc_id OR n.id = $doc_id
+        if self._driver is None:
+            return []
+
+        target = (doc_id or "").strip()
+        if not target:
+            return []
+
+        rel_filter = ""
+        params: dict[str, Any] = {"doc_id": target, "limit": int(limit)}
+        if rel_types:
+            rel_filter = "AND type(r) IN $rel_types"
+            params["rel_types"] = list(rel_types)
+
+        cypher = f"""
+        MATCH (n:Paper)-[r]-(m:Paper)
+        WHERE (n.doc_id = $doc_id OR n.arxiv_id = $doc_id OR n.id = $doc_id)
+          {rel_filter}
         RETURN type(r) AS rel_type,
+               CASE
+                 WHEN startNode(r) = n THEN 'outgoing'
+                 ELSE 'incoming'
+               END AS direction,
+               labels(m) AS labels,
                coalesce(m.doc_id, m.arxiv_id, m.id, elementId(m)) AS neighbor_id,
-               coalesce(m.title, '') AS title,
-               m.year AS year
+               coalesce(m.arxiv_id, '') AS arxiv_id,
+               coalesce(m.title, m.name, '') AS title,
+               coalesce(m.publication_date, '') AS publication_date,
+               coalesce(m.year, m.publication_year, m.pub_year) AS year,
+               coalesce(m.authors, []) AS authors
+        ORDER BY year DESC, title ASC
         LIMIT $limit
         """
+
         session_kwargs = {"database": self.database} if self.database else {}
         with self._driver.session(**session_kwargs) as session:
-            records = session.run(cypher, doc_id=doc_id, limit=int(limit))
+            records = session.run(cypher, **params)
             return [dict(record) for record in records]
 
     def fuse_and_rank(
