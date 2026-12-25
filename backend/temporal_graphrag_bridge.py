@@ -283,14 +283,19 @@ class TemporalGraphRAGBridge:
             else (self.config.decay_lambda if self.config else 0.15)
         )
 
+        seed_doc_ids: set[str] = set()
+        graph_doc_ids: set[str] = set()
+
         merged: dict[str, dict[str, float | RetrievalHit]] = {}
         for hit in seed_hits or []:
+            seed_doc_ids.add(hit.doc_id)
             entry = merged.setdefault(
                 hit.doc_id, {"vec": 0.0, "graph": 0.0, "hit": hit}
             )
             entry["vec"] = max(float(entry["vec"]), float(hit.score))
 
         for hit in graph_hits or []:
+            graph_doc_ids.add(hit.doc_id)
             entry = merged.setdefault(
                 hit.doc_id, {"vec": 0.0, "graph": 0.0, "hit": hit}
             )
@@ -317,9 +322,13 @@ class TemporalGraphRAGBridge:
                     timestamp=base_hit.timestamp,
                     metadata={
                         **(base_hit.metadata or {}),
-                        "vec_score": round(vec_s, 4),
-                        "graph_score": round(graph_s, 4),
-                        "temporal_score": round(temp_s, 4),
+                        "vec_score": vec_s,
+                        "graph_score": graph_s,
+                        "temporal_score": temp_s,
+                        "graph_only": (
+                            base_hit.doc_id in graph_doc_ids
+                            and base_hit.doc_id not in seed_doc_ids
+                        ),
                     },
                 )
             )
@@ -338,8 +347,8 @@ class TemporalGraphRAGBridge:
             formatted_context=formatted,
             neo4j_connected=self.neo4j_connected,
             elapsed_ms=elapsed_ms,
-        )
-        
+        )    
+            
     def score_hybrid(
         self,
         vector_hits: list[RetrievalHit] | None = None,
