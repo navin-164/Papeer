@@ -228,6 +228,34 @@ class TemporalGraphRAGBridge:
             self._driver = None
         self.neo4j_connected = False
 
+    def _query_neighbors_cypher(
+        self,
+        session: Any,
+        where_clause: str,
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        cypher = f"""
+        MATCH (n:Paper)-[r]-(m:Paper)
+        WHERE {where_clause}
+        RETURN type(r) AS rel_type,
+               CASE
+                 WHEN startNode(r) = n THEN 'outgoing'
+                 ELSE 'incoming'
+               END AS direction,
+               labels(m) AS labels,
+               coalesce(n.doc_id, n.arxiv_id, '') AS matched_doc_id,
+               coalesce(n.title, '') AS matched_title,
+               coalesce(m.doc_id, m.arxiv_id, m.id, elementId(m)) AS neighbor_id,
+               coalesce(m.arxiv_id, '') AS arxiv_id,
+               coalesce(m.title, m.name, '') AS title,
+               coalesce(m.publication_date, '') AS publication_date,
+               coalesce(m.year, m.publication_year, m.pub_year) AS year,
+               coalesce(m.authors, []) AS authors
+        ORDER BY year DESC, title ASC
+        LIMIT $limit
+        """
+        return [dict(record) for record in session.run(cypher, **params)]
+
     def get_neighbors(
         self,
         doc_id: str,
@@ -244,36 +272,41 @@ class TemporalGraphRAGBridge:
             return []
 
         rel_filter = ""
-        params: dict[str, Any] = {"doc_id": target, "limit": int(limit)}
+        base_params: dict[str, Any] = {"target": target, "limit": int(limit)}
         if rel_types:
-            rel_filter = "AND type(r) IN $rel_types"
-            params["rel_types"] = list(rel_types)
-
-        cypher = f"""
-        MATCH (n:Paper)-[r]-(m:Paper)
-        WHERE (n.doc_id = $doc_id OR n.arxiv_id = $doc_id OR n.id = $doc_id)
-          {rel_filter}
-        RETURN type(r) AS rel_type,
-               CASE
-                 WHEN startNode(r) = n THEN 'outgoing'
-                 ELSE 'incoming'
-               END AS direction,
-               labels(m) AS labels,
-               coalesce(m.doc_id, m.arxiv_id, m.id, elementId(m)) AS neighbor_id,
-               coalesce(m.arxiv_id, '') AS arxiv_id,
-               coalesce(m.title, m.name, '') AS title,
-               coalesce(m.publication_date, '') AS publication_date,
-               coalesce(m.year, m.publication_year, m.pub_year) AS year,
-               coalesce(m.authors, []) AS authors
-        ORDER BY year DESC, title ASC
-        LIMIT $limit
-        """
+            rel_filter = " AND type(r) IN $rel_types"
+            base_params["rel_types"] = list(rel_types)
 
         session_kwargs = {"database": self.database} if self.database else {}
         with self._driver.session(**session_kwargs) as session:
-            records = session.run(cypher, **params)
-            return [dict(record) for record in records]
+            # Stage 1: Exact ID match
+            rows = self._query_neighbors_cypher(
+                session,
+                f"(n.doc_id = $target OR n.arxiv_id = $target OR n.id = $target){rel_filter}",
+                base_params,
+            )
+            if rows:
+                return rows
 
+            # Stage 2: Exact case-insensitive title match
+            rows = self._query_neighbors_cypher(
+                session,
+                f"toLower(coalesce(n.title, '')) = toLower($target){rel_filter}",
+                base_params,
+            )
+            if rows:
+                return rows
+
+            # Stage 3: Partial/typed title match (only if >= 3 chars to avoid overly broad hits)
+            if len(target) >= 3:
+                return self._query_neighbors_cypher(
+                    session,
+                    f"toLower(coalesce(n.title, '')) CONTAINS toLower($target){rel_filter}",
+                    base_params,
+                )
+
+            return []
+        
     def fuse_and_rank(
         self,
         query: str,
