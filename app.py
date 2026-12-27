@@ -63,6 +63,20 @@ def _retrieve_chat_visuals(session_id: str, query: str) -> list[dict[str, Any]]:
         return []
 
 
+def _render_chat_image(img_path: str, caption: str, art_type: str) -> None:
+    max_width = 560 if art_type == "table" else 460
+    max_height = 360 if art_type == "table" else 340
+    try:
+        from PIL import Image
+
+        with Image.open(img_path) as img:
+            img = img.copy()
+            img.thumbnail((max_width, max_height))
+            st.image(img, caption=caption, width=img.width)
+    except Exception:
+        st.image(img_path, caption=caption, width=max_width)
+
+
 @st.cache_resource
 def get_store() -> SessionStore:
     return SessionStore(
@@ -125,12 +139,13 @@ def _render_sidebar(store: SessionStore) -> tuple[str, dict[str, Any]]:
             store.rename_session(selected_id, rename_val)
             st.rerun()
 
-        confirm_del = st.checkbox("Confirm permanent deletion", key="confirm_delete_session")
+        confirm_key = f"confirm_delete_{selected_id}"
+        confirm_del = st.checkbox("Confirm permanent deletion", key=confirm_key)
         if st.button("Delete Session", type="secondary", disabled=not confirm_del, width="stretch"):
             store.delete_session(selected_id)
             st.session_state.pop("active_session_id", None)
             st.session_state.pop(f"chat_artifacts_{selected_id}", None)
-            st.session_state["confirm_delete_session"] = False
+            st.session_state.pop(confirm_key, None)
             st.rerun()
 
     st.sidebar.divider()
@@ -248,13 +263,11 @@ def _render_chat_tab(store: SessionStore, session_id: str) -> None:
                 for art in artifact_map.get(idx, []):
                     img_path = art.get("image_path")
                     if img_path and Path(img_path).exists():
-                        label = f"{str(art.get('artifact_type', 'figure')).title()} (p.{art.get('page', '?')})"
-                        caption = str(art.get("caption") or "").strip()
-                        st.image(
-                            img_path,
-                            caption=f"{label} — {caption}" if caption else label,
-                            width="stretch",
-                        )
+                        art_type = str(art.get("artifact_type", "figure")).lower()
+                        label = f"{art_type.title()} (p.{art.get('page', '?')})"
+                        caption_text = str(art.get("caption") or "").strip()
+                        caption = f"{label} — {caption_text}" if caption_text else label
+                        _render_chat_image(img_path, caption, art_type)
 
     mode = st.radio("Prompt mode", ["Chat (LangGraph)", "BTW (Quick side question)"], horizontal=True)
     prompt = st.chat_input("Ask about this session's papers or verify a claim...")
