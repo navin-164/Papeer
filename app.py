@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -40,7 +41,26 @@ from backend.rag_graph_temporal_hook import (  # noqa: E402
 from backend.session_store import SessionStore  # noqa: E402
 from backend.temporal_graphrag_bridge import RetrievalHit  # noqa: E402
 
+try:
+    from backend.visual_store import search_visual_artifacts  # noqa: E402
+except Exception:  # pragma: no cover
+    search_visual_artifacts = None  # type: ignore[assignment]
+
 DEFAULT_API_URL = os.getenv("PAPEER_API_URL", "http://127.0.0.1:8000").rstrip("/")
+
+_VISUAL_CHAT_RE = re.compile(
+    r"\b(fig(?:ure)?|table|chart|plot|diagram|architecture|compare|comparison|results?|metrics?|timeline|visual)\b",
+    re.IGNORECASE,
+)
+
+
+def _retrieve_chat_visuals(session_id: str, query: str) -> list[dict[str, Any]]:
+    if search_visual_artifacts is None or not _VISUAL_CHAT_RE.search(query):
+        return []
+    try:
+        return search_visual_artifacts(session_id=session_id, query=query, top_k=3, min_score=0.18)
+    except Exception:
+        return []
 
 
 @st.cache_resource
@@ -109,6 +129,7 @@ def _render_sidebar(store: SessionStore) -> tuple[str, dict[str, Any]]:
         if st.button("Delete Session", type="secondary", disabled=not confirm_del, width="stretch"):
             store.delete_session(selected_id)
             st.session_state.pop("active_session_id", None)
+            st.session_state.pop(f"chat_artifacts_{selected_id}", None)
             st.session_state["confirm_delete_session"] = False
             st.rerun()
 
@@ -146,6 +167,9 @@ def _render_documents_panel(store: SessionStore, session_id: str) -> None:
             st.success(f"Indexed {res['filename']} ({res['chunks_indexed']} chunks)")
             if res.get("graph_seed", {}).get("seeded"):
                 st.caption(f"Neo4j seeded: {res['graph_seed'].get('papers_upserted', 0)} papers")
+            vis = res.get("visual_artifacts") or {}
+            if vis.get("extracted"):
+                st.caption(f"Visuals: {vis.get('indexed', 0)}/{vis.get('extracted', 0)} indexed")
             st.rerun()
 
     with col_disk:
@@ -191,22 +215,52 @@ def _render_documents_panel(store: SessionStore, session_id: str) -> None:
         st.info("No PDFs in this session yet. Upload one, load from disk, or fetch a URL.")
 
 
+def _load_session_artifact_map(store: SessionStore, session_id: str) -> dict[int, list[dict[str, Any]]]:
+    artifact_map_key = f"chat_artifacts_{session_id}"
+    persisted: dict[int, list[dict[str, Any]]] = {}
+    if hasattr(store, "get_session_attachments"):
+        try:
+            persisted = store.get_session_attachments(session_id)
+        except Exception:
+            persisted = {}
+
+    cached: dict[int, list[dict[str, Any]]] = st.session_state.get(artifact_map_key) or {}
+    merged: dict[int, list[dict[str, Any]]] = {**persisted, **cached}
+    st.session_state[artifact_map_key] = merged
+    return merged
+
+
 def _render_chat_tab(store: SessionStore, session_id: str) -> None:
     _render_documents_panel(store, session_id)
     st.divider()
 
+    artifact_map_key = f"chat_artifacts_{session_id}"
+    artifact_map = _load_session_artifact_map(store, session_id)
+
     messages = store.get_messages(session_id)
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         prefix = " *(BTW)* " if msg.get("mode") == "btw" else ""
         with st.chat_message(msg["role"]):
             if prefix:
                 st.caption("Side question (BTW)")
             st.markdown(msg["content"])
+            if msg["role"] == "assistant":
+                for art in artifact_map.get(idx, []):
+                    img_path = art.get("image_path")
+                    if img_path and Path(img_path).exists():
+                        label = f"{str(art.get('artifact_type', 'figure')).title()} (p.{art.get('page', '?')})"
+                        caption = str(art.get("caption") or "").strip()
+                        st.image(
+                            img_path,
+                            caption=f"{label} — {caption}" if caption else label,
+                            width="stretch",
+                        )
 
     mode = st.radio("Prompt mode", ["Chat (LangGraph)", "BTW (Quick side question)"], horizontal=True)
     prompt = st.chat_input("Ask about this session's papers or verify a claim...")
     if prompt:
         store.append_message(session_id, "user", prompt, mode="btw" if mode.startswith("BTW") else "chat")
+        attachments: list[dict[str, Any]] = []
         if mode.startswith("BTW"):
             docs = store.list_documents(session_id)
             ctx = "\n".join(d["filename"] for d in docs)
@@ -215,16 +269,30 @@ def _render_chat_tab(store: SessionStore, session_id: str) -> None:
         else:
             graph = get_rag_graph()
             config = {"configurable": {"thread_id": session_id}}
-            result = graph.invoke(
-                {
-                    "messages": [{"role": "user", "content": prompt}],
-                    "session_id": session_id,
-                    "query": prompt,
-                },
-                config=config,
-            )
+            initial_state: dict[str, Any] = {
+                "messages": [{"role": "user", "content": prompt}],
+                "session_id": session_id,
+                "query": prompt,
+                "retrieved_docs": [],
+            }
+            graph_channels = getattr(graph, "channels", None) or {}
+            if "docs" in graph_channels:
+                initial_state["docs"] = []
+            if "context" in graph_channels:
+                initial_state["context"] = ""
+
+            result = graph.invoke(initial_state, config=config)
             answer = result.get("answer") or "No answer generated."
             store.append_message(session_id, "assistant", answer, mode="chat")
+            attachments = _retrieve_chat_visuals(session_id, prompt)
+
+        updated_messages = store.get_messages(session_id)
+        if attachments and updated_messages:
+            assistant_idx = len(updated_messages) - 1
+            artifact_map[assistant_idx] = attachments
+            st.session_state[artifact_map_key] = artifact_map
+            if hasattr(store, "set_message_attachments"):
+                store.set_message_attachments(session_id, assistant_idx, attachments)
         st.rerun()
 
 
@@ -306,6 +374,8 @@ def _render_hybrid_query_response(resp: dict[str, Any]) -> None:
     neo4j_ok = bool(resp.get("neo4j_connected", False))
     warnings = resp.get("warnings") or []
     hits = resp.get("hits") or []
+    tables = resp.get("tables") or []
+    figures = resp.get("figures") or []
 
     st.caption(
         f"Mode: **{mode}** | Elapsed: **{elapsed:.2f} ms** | "
@@ -329,6 +399,28 @@ def _render_hybrid_query_response(resp: dict[str, Any]) -> None:
         for h in hits
     ]
     st.dataframe(table_rows, width="stretch", hide_index=True)
+
+    for tbl in tables:
+        cols = tbl.get("columns") or []
+        rows = tbl.get("rows") or []
+        if cols and rows:
+            st.markdown(f"#### {tbl.get('title', 'Comparison Table')}")
+            st.dataframe([dict(zip(cols, r)) for r in rows], width="stretch", hide_index=True)
+            if tbl.get("caption"):
+                st.caption(str(tbl["caption"]))
+
+    for fig in figures:
+        series = fig.get("series") or []
+        if not series:
+            continue
+        st.markdown(f"#### {fig.get('title', 'Figure')}")
+        chart_rows = {
+            str(item.get("doc_id", idx)): float(item.get("score", 0.0) or 0.0)
+            for idx, item in enumerate(series)
+        }
+        st.bar_chart(chart_rows)
+        if fig.get("caption"):
+            st.caption(str(fig["caption"]))
 
     with st.expander("Hit metadata & score breakdown", expanded=False):
         st.json(

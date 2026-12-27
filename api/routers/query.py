@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["temporal-graphrag"])
 
 _ARXIV_RE = re.compile(r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b")
+_VISUAL_TRIGGER_RE = re.compile(
+    r"\b(compare|comparison|lineage|evolution|trend|timeline|score|table|chart|figure|breakdown|vs)\b",
+    re.IGNORECASE,
+)
 _STOPWORDS = frozenset(
     {
         "a",
@@ -81,6 +85,10 @@ class RouterQueryRequest(BaseModel):
         default=False,
         description="Include sample normalized hits when no live index callback is attached.",
     )
+    include_visuals: bool | None = Field(
+        default=None,
+        description="Optional override to force or suppress structured tables/figures.",
+    )
     alpha_vector: float | None = Field(
         default=None, ge=0.0, le=1.0, description="Optional override for vector weight."
     )
@@ -103,6 +111,28 @@ class RouterHit(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class ResponseTable(BaseModel):
+    """Structured table payload attached to query responses."""
+
+    id: str
+    title: str
+    columns: list[str]
+    rows: list[list[Any]]
+    caption: str | None = None
+
+
+class ResponseFigure(BaseModel):
+    """Structured chart/figure specification attached to query responses."""
+
+    id: str
+    kind: Literal["bar", "timeline", "score_breakdown"]
+    title: str
+    x_label: str
+    y_label: str
+    series: list[dict[str, Any]]
+    caption: str | None = None
+
+
 class RouterQueryResponse(BaseModel):
     """Response schema for `POST /api/v1/query`."""
 
@@ -111,8 +141,110 @@ class RouterQueryResponse(BaseModel):
     neo4j_connected: bool
     weights: dict[str, float]
     hits: list[RouterHit]
+    tables: list[ResponseTable] = Field(default_factory=list)
+    figures: list[ResponseFigure] = Field(default_factory=list)
     retrieval_mode: str = "live"
     warnings: list[str] = Field(default_factory=list)
+
+
+def _needs_visuals(query: str, hits_count: int, override: bool | None = None) -> bool:
+    """Decide whether structured tables/figures should be generated for a query."""
+    if override is not None:
+        return override
+    if hits_count < 2:
+        return False
+    return bool(_VISUAL_TRIGGER_RE.search(query))
+
+
+def _build_tables_and_figures(
+    query: str,
+    fused: list[RetrievalHit],
+    include_visuals: bool | None = None,
+) -> tuple[list[ResponseTable], list[ResponseFigure]]:
+    """Build deterministic tables and figures from already-computed fused hits."""
+    if not _needs_visuals(query, len(fused), include_visuals):
+        return [], []
+
+    table_rows: list[list[Any]] = []
+    score_series: list[dict[str, Any]] = []
+    timeline_series: list[dict[str, Any]] = []
+
+    for hit in fused:
+        meta = hit.metadata or {}
+        year_val = int(hit.timestamp) if isinstance(hit.timestamp, (int, float)) else None
+        vec_score = round(float(meta.get("vec_score", 0.0) or 0.0), 4)
+        graph_score = round(float(meta.get("graph_score", 0.0) or 0.0), 4)
+        temporal_score = round(float(meta.get("temporal_score", 0.0) or 0.0), 4)
+        total_score = round(float(hit.score), 4)
+
+        table_rows.append(
+            [
+                hit.doc_id,
+                hit.source,
+                year_val,
+                total_score,
+                vec_score,
+                graph_score,
+                temporal_score,
+            ]
+        )
+        score_series.append(
+            {
+                "doc_id": hit.doc_id,
+                "source": hit.source,
+                "score": total_score,
+                "vec_score": vec_score,
+                "graph_score": graph_score,
+                "temporal_score": temporal_score,
+            }
+        )
+        if year_val is not None:
+            timeline_series.append(
+                {
+                    "doc_id": hit.doc_id,
+                    "year": year_val,
+                    "source": hit.source,
+                    "score": total_score,
+                    "rel_type": meta.get("rel_type"),
+                }
+            )
+
+    tables = [
+        ResponseTable(
+            id="retrieval_comparison",
+            title="Hybrid Retrieval Comparison",
+            columns=["doc_id", "source", "year", "score", "vec", "graph", "temporal"],
+            rows=table_rows,
+            caption="Fused vector, Neo4j graph, and temporal decay breakdown.",
+        )
+    ]
+
+    figures: list[ResponseFigure] = [
+        ResponseFigure(
+            id="score_breakdown",
+            kind="score_breakdown",
+            title="Hybrid Score Breakdown",
+            x_label="doc_id",
+            y_label="score",
+            series=score_series,
+            caption="Per-hit hybrid scores and component contributions.",
+        )
+    ]
+    if len(timeline_series) >= 2:
+        timeline_series.sort(key=lambda item: item["year"])
+        figures.append(
+            ResponseFigure(
+                id="publication_timeline",
+                kind="timeline",
+                title="Publication & Citation Timeline",
+                x_label="year",
+                y_label="score",
+                series=timeline_series,
+                caption="Retrieved papers ordered by publication year.",
+            )
+        )
+
+    return tables, figures
 
 
 def _get_bridge(request: Request) -> TemporalGraphRAGBridge:
@@ -226,7 +358,6 @@ def _query_search_terms(query: str, vector_hits: list[RetrievalHit]) -> list[str
         if cleaned and cleaned not in terms:
             terms.append(cleaned)
 
-    # Fallback phrase/tokens for free-text research questions.
     tokens = [
         tok
         for tok in re.findall(r"[A-Za-z0-9\-]{3,}", q.lower())
@@ -350,7 +481,6 @@ def _collect_live_hits(
                 warnings.append(f"vector_store_error: {exc}")
                 break
 
-    # Seed fallback from Neo4j Paper nodes when Qdrant returns no hits for a title/ID query.
     if not vector_hits and connected and getattr(bridge, "_driver", None) is not None:
         clean_q = payload.query.strip()
         session_kwargs = {"database": bridge.database} if getattr(bridge, "database", None) else {}
@@ -577,6 +707,12 @@ async def run_query(payload: RouterQueryRequest, request: Request) -> RouterQuer
             connect_if_needed=False,
         )
 
+    tables, figures = _build_tables_and_figures(
+        query=payload.query,
+        fused=fused,
+        include_visuals=payload.include_visuals,
+    )
+
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return RouterQueryResponse(
         query=payload.query,
@@ -598,6 +734,8 @@ async def run_query(payload: RouterQueryRequest, request: Request) -> RouterQuer
             )
             for hit in fused
         ],
+        tables=tables,
+        figures=figures,
         retrieval_mode=retrieval_mode,
         warnings=warnings,
     )

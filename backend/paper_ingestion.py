@@ -25,6 +25,7 @@ from backend import paper_loader, vector_store
 from backend.graph_ingestion_hook import extract_arxiv_id, seed_paper_graph_after_ingestion
 from backend.rag_graph_temporal_hook import retrieve_temporal_context
 from backend.session_store import SessionStore
+from backend.visual_store import upsert_visual_artifacts
 
 DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
@@ -32,7 +33,12 @@ ENABLE_POST_INGEST_GRAPH_SEED = (
     os.getenv("ENABLE_POST_INGEST_GRAPH_SEED", "true").strip().lower()
     in {"1", "true", "yes", "on"}
 )
+ENABLE_VISUAL_INGEST = (
+    os.getenv("ENABLE_VISUAL_INGEST", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_FIG_CAPTION_RE = re.compile(r"^(?:fig(?:ure)?\.?\s*\d+[:.\s].*)", re.IGNORECASE | re.MULTILINE)
 
 
 def _build_llm() -> ChatGroq:
@@ -58,6 +64,153 @@ def _extract_year_from_metadata(meta: dict[str, Any]) -> int | None:
             if match:
                 return int(match.group(1))
     return None
+
+
+def _session_artifacts_dir(store: SessionStore, session_id: str, doc_id: str) -> Path:
+    base_dir = getattr(store, "data_dir", None)
+    root = Path(base_dir) if base_dir else store.session_dir(session_id).parent
+    out_dir = root / session_id / "artifacts" / doc_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _extract_page_figure_caption(page: Any, img_bbox: Any) -> str:
+    try:
+        blocks = page.get_text("blocks") or []
+    except Exception:
+        return ""
+    img_y1 = float(img_bbox[3]) if img_bbox and len(img_bbox) >= 4 else 0.0
+    best_caption = ""
+    best_dist = 90.0
+    for b in blocks:
+        if len(b) < 5:
+            continue
+        _x0, y0, _x1, _y1, text = b[:5]
+        txt = " ".join(str(text or "").split()).strip()
+        if not txt or not _FIG_CAPTION_RE.match(txt):
+            continue
+        dist = abs(float(y0) - img_y1)
+        if dist <= best_dist:
+            best_dist = dist
+            best_caption = txt[:300]
+    return best_caption
+
+
+def extract_and_index_pdf_visuals(
+    store: SessionStore,
+    session_id: str,
+    doc_id: str,
+    pdf_path: str | Path,
+    *,
+    arxiv_id: str | None = None,
+    year: int | None = None,
+    min_img_side: int = 120,
+    max_artifacts_per_doc: int = 24,
+) -> dict[str, Any]:
+    """Extract PDF figures and rendered table PNGs, then upsert into Qdrant CLIP."""
+    if not ENABLE_VISUAL_INGEST:
+        return {"extracted": 0, "indexed": 0, "reason": "disabled"}
+
+    path = Path(pdf_path)
+    if not path.exists():
+        return {"extracted": 0, "indexed": 0, "error": "pdf_not_found"}
+
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return {"extracted": 0, "indexed": 0, "error": "pymupdf_not_installed"}
+
+    out_dir = _session_artifacts_dir(store, session_id, doc_id)
+    artifacts: list[dict[str, Any]] = []
+    seen_xrefs: set[int] = set()
+
+    doc = fitz.open(str(path))
+    try:
+        for page_idx in range(len(doc)):
+            if len(artifacts) >= max_artifacts_per_doc:
+                break
+            page = doc[page_idx]
+            page_num = page_idx + 1
+
+            # 1. Embedded figures
+            for img_idx, img_info in enumerate(page.get_images(full=True) or []):
+                if len(artifacts) >= max_artifacts_per_doc:
+                    break
+                xref = int(img_info[0])
+                if xref in seen_xrefs:
+                    continue
+                width = int(img_info[2] or 0)
+                height = int(img_info[3] or 0)
+                if width < min_img_side or height < min_img_side:
+                    continue
+                rects = page.get_image_rects(xref)
+                bbox = rects[0] if rects else None
+                try:
+                    pix = fitz.Pixmap(doc, xref)
+                    if pix.n - pix.alpha > 3:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    img_path = out_dir / f"fig_p{page_num}_{img_idx}.png"
+                    pix.save(str(img_path))
+                    seen_xrefs.add(xref)
+                    caption = _extract_page_figure_caption(page, bbox)
+                    artifacts.append(
+                        {
+                            "image_path": str(img_path),
+                            "artifact_type": "figure",
+                            "doc_id": doc_id,
+                            "page": page_num,
+                            "caption": caption or f"Figure on page {page_num}",
+                            **({"arxiv_id": arxiv_id} if arxiv_id else {}),
+                            **({"year": year} if year is not None else {}),
+                        }
+                    )
+                except Exception:
+                    continue
+
+            # 2. Tables rendered as PNGs (treated as visual artifacts)
+            find_tables = getattr(page, "find_tables", None)
+            if callable(find_tables):
+                try:
+                    tabs = list(find_tables().tables or [])
+                except Exception:
+                    tabs = []
+                for t_idx, tab in enumerate(tabs):
+                    if len(artifacts) >= max_artifacts_per_doc:
+                        break
+                    rect = getattr(tab, "bbox", None)
+                    if not rect:
+                        continue
+                    try:
+                        clip = fitz.Rect(rect)
+                        if clip.width < 80 or clip.height < 40:
+                            continue
+                        pix = page.get_pixmap(clip=clip, dpi=150)
+                        img_path = out_dir / f"table_p{page_num}_{t_idx}.png"
+                        pix.save(str(img_path))
+                        artifacts.append(
+                            {
+                                "image_path": str(img_path),
+                                "artifact_type": "table",
+                                "doc_id": doc_id,
+                                "page": page_num,
+                                "caption": f"Table {t_idx + 1} on page {page_num}",
+                                **({"arxiv_id": arxiv_id} if arxiv_id else {}),
+                                **({"year": year} if year is not None else {}),
+                            }
+                        )
+                    except Exception:
+                        continue
+    finally:
+        doc.close()
+
+    if not artifacts:
+        return {"extracted": 0, "indexed": 0}
+
+    try:
+        indexed = upsert_visual_artifacts(session_id, artifacts)
+        return {"extracted": len(artifacts), "indexed": indexed}
+    except Exception as exc:
+        return {"extracted": len(artifacts), "indexed": 0, "error": str(exc)}
 
 
 def _extract_docs_from_pdf(pdf_path: Path) -> list[Document]:
@@ -180,6 +333,32 @@ def _run_graph_seed_hook(
     )
 
 
+def _finalize_visual_ingestion(
+    store: SessionStore,
+    session_id: str,
+    doc_id: str,
+    pdf_path: Path,
+    filename: str,
+    source_ref: str,
+    docs: list[Document],
+) -> dict[str, Any]:
+    first_meta = (docs[0].metadata or {}) if docs else {}
+    arxiv_id = (
+        first_meta.get("arxiv_id")
+        or extract_arxiv_id(source_ref)
+        or extract_arxiv_id(filename)
+    )
+    year = _extract_year_from_metadata(first_meta)
+    return extract_and_index_pdf_visuals(
+        store=store,
+        session_id=session_id,
+        doc_id=doc_id,
+        pdf_path=pdf_path,
+        arxiv_id=str(arxiv_id) if arxiv_id else None,
+        year=year,
+    )
+
+
 def _download_pdf(url: str, dest_path: Path, timeout_s: float = 30.0) -> Path:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
@@ -244,11 +423,15 @@ def ingest_uploaded_pdf(
         doc_id=doc_id,
         docs=docs,
     )
+    visual_artifacts = _finalize_visual_ingestion(
+        store, session_id, doc_id, dest, safe_name, safe_name, docs
+    )
     return {
         "doc_id": doc_id,
         "filename": safe_name,
         "chunks_indexed": chunks_indexed,
         "graph_seed": graph_seed,
+        "visual_artifacts": visual_artifacts,
     }
 
 
@@ -285,11 +468,15 @@ def ingest_disk_pdf(store: SessionStore, session_id: str, source_path: str) -> d
         doc_id=doc_id,
         docs=docs,
     )
+    visual_artifacts = _finalize_visual_ingestion(
+        store, session_id, doc_id, dest, safe_name, str(src), docs
+    )
     return {
         "doc_id": doc_id,
         "filename": safe_name,
         "chunks_indexed": chunks_indexed,
         "graph_seed": graph_seed,
+        "visual_artifacts": visual_artifacts,
     }
 
 
@@ -329,11 +516,15 @@ def ingest_web_pdf(store: SessionStore, session_id: str, url: str) -> dict[str, 
         doc_id=doc_id,
         docs=docs,
     )
+    visual_artifacts = _finalize_visual_ingestion(
+        store, session_id, doc_id, dest, safe_name, clean_url, docs
+    )
     return {
         "doc_id": doc_id,
         "filename": safe_name,
         "chunks_indexed": chunks_indexed,
         "graph_seed": graph_seed,
+        "visual_artifacts": visual_artifacts,
     }
 
 

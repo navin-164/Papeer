@@ -16,7 +16,7 @@ def _utc_now() -> str:
 
 
 class SessionStore:
-    """Stores sessions, messages, and PDF manifests until explicitly deleted."""
+    """Stores sessions, messages, attachments, and PDF manifests until explicitly deleted."""
 
     def __init__(self, db_path: Path, data_dir: Path) -> None:
         self.db_path = Path(db_path)
@@ -59,6 +59,13 @@ class SessionStore:
                     stored_path TEXT,
                     summary TEXT,
                     added_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS message_attachments (
+                    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    message_index INTEGER NOT NULL,
+                    attachments_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, message_index)
                 );
                 """
             )
@@ -179,3 +186,47 @@ class SessionStore:
                 (session_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def set_message_attachments(
+        self,
+        session_id: str,
+        message_index: int,
+        attachments: list[dict[str, Any]],
+    ) -> None:
+        now = _utc_now()
+        payload = json.dumps(attachments or [], ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO message_attachments (session_id, message_index, attachments_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id, message_index) DO UPDATE SET
+                    attachments_json = excluded.attachments_json,
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, int(message_index), payload, now),
+            )
+
+    def get_session_attachments(self, session_id: str) -> dict[int, list[dict[str, Any]]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT message_index, attachments_json
+                FROM message_attachments
+                WHERE session_id = ?
+                ORDER BY message_index ASC
+                """,
+                (session_id,),
+            ).fetchall()
+
+        out: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            msg_idx = int(row["message_index"])
+            raw_json = row["attachments_json"]
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    out[msg_idx] = parsed
+            except Exception:
+                continue
+        return out
