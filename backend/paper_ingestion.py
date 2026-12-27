@@ -22,11 +22,17 @@ from langchain_groq import ChatGroq
 from tavily import TavilyClient
 
 from backend import paper_loader, vector_store
+from backend.graph_ingestion_hook import extract_arxiv_id, seed_paper_graph_after_ingestion
 from backend.rag_graph_temporal_hook import retrieve_temporal_context
 from backend.session_store import SessionStore
 
 DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+ENABLE_POST_INGEST_GRAPH_SEED = (
+    os.getenv("ENABLE_POST_INGEST_GRAPH_SEED", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
 
 def _build_llm() -> ChatGroq:
@@ -40,6 +46,18 @@ def _safe_pdf_filename(raw_name: str) -> str:
     if not cleaned.lower().endswith(".pdf"):
         cleaned = f"{cleaned}.pdf"
     return cleaned
+
+
+def _extract_year_from_metadata(meta: dict[str, Any]) -> int | None:
+    for key in ("year", "publication_year", "creationdate", "creationDate"):
+        val = meta.get(key)
+        if isinstance(val, (int, float)):
+            return int(val)
+        if isinstance(val, str):
+            match = _YEAR_RE.search(val)
+            if match:
+                return int(match.group(1))
+    return None
 
 
 def _extract_docs_from_pdf(pdf_path: Path) -> list[Document]:
@@ -81,24 +99,39 @@ def _extract_docs_from_pdf(pdf_path: Path) -> list[Document]:
         raise RuntimeError(f"Unable to extract text from {pdf_path.name}: {exc}") from exc
 
 
-def _index_session_docs(session_id: str, doc_id: str, docs: list[Document]) -> int:
+def _index_session_docs(
+    session_id: str,
+    doc_id: str,
+    docs: list[Document],
+    *,
+    filename: str | None = None,
+    source_ref: str | None = None,
+) -> int:
     """Index parsed documents scoped to `session_id` without leaking across sessions."""
-    scoped_docs = [
-        Document(
-            page_content=d.page_content,
-            metadata={
-                **(d.metadata or {}),
-                "session_id": session_id,
-                "doc_id": doc_id,
-            },
+    inferred_arxiv_id = extract_arxiv_id(source_ref) or extract_arxiv_id(filename)
+    scoped_docs: list[Document] = []
+    for d in docs:
+        if not d.page_content.strip():
+            continue
+        meta = dict(d.metadata or {})
+        resolved_arxiv = str(meta.get("arxiv_id") or inferred_arxiv_id or "").strip()
+        resolved_year = _extract_year_from_metadata(meta)
+        scoped_docs.append(
+            Document(
+                page_content=d.page_content,
+                metadata={
+                    **meta,
+                    "session_id": session_id,
+                    "doc_id": doc_id,
+                    **({"arxiv_id": resolved_arxiv} if resolved_arxiv else {}),
+                    **({"year": resolved_year} if resolved_year is not None else {}),
+                },
+            )
         )
-        for d in docs
-        if d.page_content.strip()
-    ]
     if not scoped_docs:
         return 0
 
-    for fn_name in ("add_documents", "upsert_documents", "index_documents"):
+    for fn_name in ("add_paper", "add_documents", "upsert_documents", "index_documents"):
         fn = getattr(vector_store, fn_name, None)
         if callable(fn):
             try:
@@ -109,10 +142,42 @@ def _index_session_docs(session_id: str, doc_id: str, docs: list[Document]) -> i
                     fn(scoped_docs, namespace=session_id)
                     return len(scoped_docs)
                 except TypeError:
-                    fn(scoped_docs)
-                    return len(scoped_docs)
+                    try:
+                        fn(scoped_docs, session_id)
+                        return len(scoped_docs)
+                    except TypeError:
+                        fn(scoped_docs)
+                        return len(scoped_docs)
 
     return len(scoped_docs)
+
+
+def _run_graph_seed_hook(
+    *,
+    filename: str,
+    source_ref: str,
+    doc_id: str,
+    docs: list[Document],
+) -> dict[str, Any]:
+    if not ENABLE_POST_INGEST_GRAPH_SEED:
+        return {"seeded": False, "reason": "disabled"}
+
+    first_meta = (docs[0].metadata or {}) if docs else {}
+    arxiv_id = (
+        first_meta.get("arxiv_id")
+        or extract_arxiv_id(source_ref)
+        or extract_arxiv_id(filename)
+    )
+    meta = {
+        "doc_id": doc_id,
+        "source": source_ref,
+        **({"arxiv_id": arxiv_id} if arxiv_id else {}),
+    }
+    return seed_paper_graph_after_ingestion(
+        filename=filename,
+        metadata=meta,
+        max_refs_per_paper=10,
+    )
 
 
 def _download_pdf(url: str, dest_path: Path, timeout_s: float = 30.0) -> Path:
@@ -166,8 +231,25 @@ def ingest_uploaded_pdf(
         filename=safe_name,
         stored_path=str(dest),
     )
-    chunks_indexed = _index_session_docs(session_id, doc_id, docs)
-    return {"doc_id": doc_id, "filename": safe_name, "chunks_indexed": chunks_indexed}
+    chunks_indexed = _index_session_docs(
+        session_id,
+        doc_id,
+        docs,
+        filename=safe_name,
+        source_ref=safe_name,
+    )
+    graph_seed = _run_graph_seed_hook(
+        filename=safe_name,
+        source_ref=safe_name,
+        doc_id=doc_id,
+        docs=docs,
+    )
+    return {
+        "doc_id": doc_id,
+        "filename": safe_name,
+        "chunks_indexed": chunks_indexed,
+        "graph_seed": graph_seed,
+    }
 
 
 def ingest_disk_pdf(store: SessionStore, session_id: str, source_path: str) -> dict[str, Any]:
@@ -190,34 +272,69 @@ def ingest_disk_pdf(store: SessionStore, session_id: str, source_path: str) -> d
         filename=safe_name,
         stored_path=str(dest),
     )
-    chunks_indexed = _index_session_docs(session_id, doc_id, docs)
-    return {"doc_id": doc_id, "filename": safe_name, "chunks_indexed": chunks_indexed}
+    chunks_indexed = _index_session_docs(
+        session_id,
+        doc_id,
+        docs,
+        filename=safe_name,
+        source_ref=str(src),
+    )
+    graph_seed = _run_graph_seed_hook(
+        filename=safe_name,
+        source_ref=str(src),
+        doc_id=doc_id,
+        docs=docs,
+    )
+    return {
+        "doc_id": doc_id,
+        "filename": safe_name,
+        "chunks_indexed": chunks_indexed,
+        "graph_seed": graph_seed,
+    }
 
 
 def ingest_web_pdf(store: SessionStore, session_id: str, url: str) -> dict[str, Any]:
     """Download a PDF/arXiv URL into the session folder, parse, and index it."""
-    parsed = urlparse(url.strip())
+    clean_url = url.strip()
+    parsed = urlparse(clean_url)
     raw_name = Path(parsed.path).name or "web_paper.pdf"
-    if "arxiv.org/abs/" in url:
-        arxiv_id = url.rstrip("/").split("/")[-1]
-        url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+    if "arxiv.org/abs/" in clean_url:
+        arxiv_id = clean_url.rstrip("/").split("/")[-1]
+        clean_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
         raw_name = f"{arxiv_id}.pdf"
 
     safe_name = _safe_pdf_filename(raw_name)
     dest = store.session_dir(session_id) / "pdfs" / safe_name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _download_pdf(url.strip(), dest)
+    _download_pdf(clean_url, dest)
 
     docs = _extract_docs_from_pdf(dest)
     doc_id = store.register_document(
         session_id=session_id,
         source_type="web",
-        source_ref=url.strip(),
+        source_ref=clean_url,
         filename=safe_name,
         stored_path=str(dest),
     )
-    chunks_indexed = _index_session_docs(session_id, doc_id, docs)
-    return {"doc_id": doc_id, "filename": safe_name, "chunks_indexed": chunks_indexed}
+    chunks_indexed = _index_session_docs(
+        session_id,
+        doc_id,
+        docs,
+        filename=safe_name,
+        source_ref=clean_url,
+    )
+    graph_seed = _run_graph_seed_hook(
+        filename=safe_name,
+        source_ref=clean_url,
+        doc_id=doc_id,
+        docs=docs,
+    )
+    return {
+        "doc_id": doc_id,
+        "filename": safe_name,
+        "chunks_indexed": chunks_indexed,
+        "graph_seed": graph_seed,
+    }
 
 
 def summarize_session_papers(

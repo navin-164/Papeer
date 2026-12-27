@@ -144,6 +144,8 @@ def _render_documents_panel(store: SessionStore, session_id: str) -> None:
         if uploaded is not None and st.button("Ingest Upload", key=f"btn_up_{session_id}", width="stretch"):
             res = ingest_uploaded_pdf(store, session_id, uploaded.name, uploaded.getvalue())
             st.success(f"Indexed {res['filename']} ({res['chunks_indexed']} chunks)")
+            if res.get("graph_seed", {}).get("seeded"):
+                st.caption(f"Neo4j seeded: {res['graph_seed'].get('papers_upserted', 0)} papers")
             st.rerun()
 
     with col_disk:
@@ -157,7 +159,11 @@ def _render_documents_panel(store: SessionStore, session_id: str) -> None:
                 st.error(str(exc))
 
     with col_web:
-        web_url = st.text_input("PDF or arXiv URL", placeholder="https://arxiv.org/abs/2510.23642", key=f"web_{session_id}")
+        web_url = st.text_input(
+            "PDF or arXiv URL",
+            placeholder="https://arxiv.org/abs/2510.23642",
+            key=f"web_{session_id}",
+        )
         if st.button("Load from Web", key=f"btn_web_{session_id}", width="stretch"):
             try:
                 res = ingest_web_pdf(store, session_id, web_url)
@@ -227,7 +233,7 @@ def _render_summary_evolution_tab(store: SessionStore, session_id: str, referenc
     doc_options = {"All session papers": None} | {f"{d['filename']} ({d['doc_id']})": d["doc_id"] for d in docs}
     selected_label = st.selectbox("Target paper for summary", list(doc_options.keys()))
 
-    col_s, col_e = st.columns(2)
+    col_s, _col_e = st.columns(2)
     with col_s:
         if st.button("Generate Paper Summary", type="primary", width="stretch"):
             with st.spinner("Summarizing session paper(s)..."):
@@ -294,7 +300,46 @@ def _render_health_panel(api_url: str, use_api: bool) -> None:
     st.json(bridge.capabilities())
 
 
-def _render_temporal_tab(cfg: dict[str, Any]) -> None:
+def _render_hybrid_query_response(resp: dict[str, Any]) -> None:
+    mode = resp.get("retrieval_mode", "unknown")
+    elapsed = float(resp.get("elapsed_ms", 0.0) or 0.0)
+    neo4j_ok = bool(resp.get("neo4j_connected", False))
+    warnings = resp.get("warnings") or []
+    hits = resp.get("hits") or []
+
+    st.caption(
+        f"Mode: **{mode}** | Elapsed: **{elapsed:.2f} ms** | "
+        f"Neo4j: **{'connected' if neo4j_ok else 'disconnected'}**"
+    )
+    for warn in warnings:
+        st.warning(str(warn))
+
+    if not hits:
+        st.info("No hits returned.")
+        return
+
+    table_rows = [
+        {
+            "doc_id": h.get("doc_id"),
+            "source": h.get("source"),
+            "score": h.get("score"),
+            "timestamp": h.get("timestamp"),
+            "content": h.get("content"),
+        }
+        for h in hits
+    ]
+    st.dataframe(table_rows, width="stretch", hide_index=True)
+
+    with st.expander("Hit metadata & score breakdown", expanded=False):
+        st.json(
+            [
+                {"doc_id": h.get("doc_id"), "metadata": h.get("metadata") or {}}
+                for h in hits
+            ]
+        )
+
+
+def _render_temporal_tab(session_id: str, cfg: dict[str, Any]) -> None:
     st.subheader("Temporal Hybrid GraphRAG Query & Evolution")
     _render_health_panel(cfg["api_url"], cfg["use_api"])
 
@@ -303,29 +348,37 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
         "Research Query",
         value="How has multimodal retrieval-augmented summarization evolved with temporal graphs?",
     )
-    include_demo = st.checkbox("Include fallback/demo vector & graph seeds", value=True)
+    rel_types = st.multiselect(
+        "Neo4j Relationship Filter (optional)",
+        options=["CITES", "EXTENDS", "IMPROVES", "USES"],
+        default=[],
+    )
+    include_demo = st.checkbox("Include fallback/demo vector & graph seeds", value=False)
 
     if st.button("Run Hybrid Retrieval", type="primary"):
-        payload = {
+        payload: dict[str, Any] = {
             "query": query,
             "top_k": cfg["top_k"],
             "reference_year": cfg["reference_year"],
+            "session_id": session_id,
+            "rel_types": rel_types or None,
             "include_vector_demo": include_demo,
             "alpha_vector": cfg["alpha_vector"],
             "beta_graph": cfg["beta_graph"],
             "gamma_temporal": cfg["gamma_temporal"],
         }
 
-        hits: list[dict[str, Any]] = []
+        rendered = False
         if cfg["use_api"]:
             try:
                 resp = _http_json("POST", f"{cfg['api_url']}/api/v1/query", payload=payload)
                 st.success(f"Completed in {resp.get('elapsed_ms', 0)} ms via FastAPI router.")
-                hits = resp.get("hits", [])
+                _render_hybrid_query_response(resp)
+                rendered = True
             except (urllib.error.URLError, TimeoutError, ValueError) as exc:
                 st.warning(f"API query failed ({exc}); running local hook fallback.")
 
-        if not hits:
+        if not rendered:
             seeds = (
                 [
                     RetrievalHit(
@@ -334,7 +387,7 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
                         source="faiss_text",
                         score=0.82,
                         timestamp=2017.0,
-                        metadata={"arxiv_id": "1706.03762"},
+                        metadata={"arxiv_id": "1706.03762", "demo": True},
                     ),
                     RetrievalHit(
                         doc_id="2510.23642",
@@ -342,7 +395,7 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
                         source="faiss_text",
                         score=0.77,
                         timestamp=2025.0,
-                        metadata={"arxiv_id": "2510.23642"},
+                        metadata={"arxiv_id": "2510.23642", "demo": True},
                     ),
                 ]
                 if include_demo
@@ -356,7 +409,7 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
                         source="neo4j",
                         score=0.90,
                         timestamp=2025.0,
-                        metadata={"hop": 1},
+                        metadata={"hop": 1, "demo": True},
                     )
                 ]
                 if include_demo
@@ -369,26 +422,32 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
                 reference_year=cfg["reference_year"],
                 top_k=cfg["top_k"],
             )
-            hits = [
-                {
-                    "doc_id": h.doc_id,
-                    "content": h.content,
-                    "source": h.source,
-                    "score": round(h.score, 4),
-                    "timestamp": h.timestamp,
-                    "metadata": h.metadata,
-                }
-                for h in bundle.hits
-            ]
-
-        if hits:
-            st.dataframe(hits, width="stretch")
-        else:
-            st.info("No hits returned.")
+            fallback_resp = {
+                "retrieval_mode": "demo_seeds" if include_demo else "empty",
+                "elapsed_ms": round(float(getattr(bundle, "elapsed_ms", 0.0)), 2),
+                "neo4j_connected": bool(getattr(bundle, "neo4j_connected", False)),
+                "warnings": (
+                    ["Running local fallback demo seeds because FastAPI was unavailable."]
+                    if include_demo
+                    else ["FastAPI unavailable and include_vector_demo is unchecked."]
+                ),
+                "hits": [
+                    {
+                        "doc_id": h.doc_id,
+                        "content": h.content,
+                        "source": h.source,
+                        "score": round(h.score, 4),
+                        "timestamp": h.timestamp,
+                        "metadata": h.metadata,
+                    }
+                    for h in bundle.hits
+                ],
+            }
+            _render_hybrid_query_response(fallback_resp)
 
     st.divider()
     st.subheader("Neo4j Citation / Neighbor Probe")
-    doc_id = st.text_input("Paper / arXiv ID", value="2510.23642")
+    doc_id = st.text_input("Paper / arXiv ID or Title", value="2510.23642")
 
     col_probe, col_reconn = st.columns([3, 1])
     with col_reconn:
@@ -404,9 +463,13 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
         target_id = doc_id.strip()
         if cfg["use_api"]:
             try:
+                query_params: dict[str, Any] = {"doc_id": target_id, "limit": 10}
+                if rel_types:
+                    query_params["rel_types"] = rel_types
+                qs = urllib.parse.urlencode(query_params, doseq=True)
                 neighbor_resp = _http_json(
                     "GET",
-                    f"{cfg['api_url']}/api/v1/graph/neighbors?doc_id={urllib.parse.quote(target_id)}&limit=10",
+                    f"{cfg['api_url']}/api/v1/graph/neighbors?{qs}",
                 )
                 if neighbor_resp.get("neo4j_connected"):
                     st.json(neighbor_resp)
@@ -416,7 +479,12 @@ def _render_temporal_tab(cfg: dict[str, Any]) -> None:
                 st.warning(f"API neighbor probe failed ({exc}); using local Neo4j bridge.")
 
         bridge = _get_live_bridge()
-        neighbors = bridge.get_neighbors(target_id, limit=10) if bridge.neo4j_connected else []
+        rel_tuple = tuple(rel_types) if rel_types else None
+        neighbors = (
+            bridge.get_neighbors(target_id, limit=10, rel_types=rel_tuple)
+            if bridge.neo4j_connected
+            else []
+        )
         payload = {
             "doc_id": target_id,
             "neo4j_connected": bool(bridge.neo4j_connected),
@@ -450,7 +518,7 @@ def main() -> None:
         _render_summary_evolution_tab(store, session_id, cfg["reference_year"])
 
     with tab_temporal:
-        _render_temporal_tab(cfg)
+        _render_temporal_tab(session_id, cfg)
 
     with tab_artifacts:
         graph_img = PROJECT_ROOT / "graph.png"

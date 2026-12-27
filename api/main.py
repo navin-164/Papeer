@@ -12,20 +12,20 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from dotenv import load_dotenv
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from api.routers.query import router as query_router 
+from api.routers.query import router as query_router
 from api.routers.sessions import router as sessions_router
-
 from backend.temporal_graphrag_bridge import (
     BridgeConfig,
     RetrievalHit,
     TemporalGraphRAGBridge,
 )
+from backend.vector_store import VectorStoreService
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ class QueryRequest(BaseModel):
         description="Reference year for temporal decay weighting.",
     )
     include_vector_demo: bool = Field(
-        default=True,
+        default=False,
         description="Include sample normalized hits when no live index callback is attached.",
     )
 
@@ -88,16 +88,32 @@ def _build_bridge_config() -> BridgeConfig:
     return cfg
 
 
+def _build_vector_store_service() -> Any | None:
+    """Safely initialize `VectorStoreService` so startup never fails if Qdrant env is absent."""
+    try:
+        return VectorStoreService()
+    except Exception as exc:
+        logger.warning("VectorStoreService unavailable at startup: %s", exc)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize `TemporalGraphRAGBridge` once per worker and clean up on shutdown."""
+    """Initialize `TemporalGraphRAGBridge` and vector store once per worker."""
     bridge = TemporalGraphRAGBridge(_build_bridge_config())
     neo4j_ok = bridge.connect_neo4j()
+    vector_store = _build_vector_store_service()
+
     app.state.bridge = bridge
     app.state.neo4j_connected = neo4j_ok
+    app.state.vector_store = vector_store
+    if vector_store is not None:
+        setattr(bridge, "vector_store", vector_store)
+
     logger.info(
-        "FastAPI bridge initialized (neo4j_connected=%s, temporal_root=%s)",
+        "FastAPI bridge initialized (neo4j_connected=%s, vector_store=%s, temporal_root=%s)",
         neo4j_ok,
+        vector_store is not None,
         bridge.config.temporal_root,
     )
     try:
@@ -131,12 +147,14 @@ async def health() -> dict[str, Any]:
     bridge: TemporalGraphRAGBridge | None = getattr(app.state, "bridge", None)
     if bridge is None:
         raise HTTPException(status_code=503, detail="Bridge not initialized.")
+    caps = dict(bridge.capabilities())
+    caps["vector_store"] = getattr(app.state, "vector_store", None) is not None
     return {
         "status": "ok",
         "neo4j_connected": bool(getattr(app.state, "neo4j_connected", False)),
         "temporal_root": str(bridge.config.temporal_root),
         "vector_index_dir": str(bridge.config.vector_index_dir),
-        "capabilities": bridge.capabilities(),
+        "capabilities": caps,
     }
 
 

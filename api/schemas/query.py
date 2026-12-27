@@ -23,16 +23,22 @@ class HybridWeights(BaseModel):
     def _validate_non_zero_sum(self) -> HybridWeights:
         """Ensure at least one retrieval signal has positive weight."""
         if (self.alpha_vector + self.beta_graph + self.gamma_temporal) <= 0.0:
-            raise ValueError("At least one of alpha_vector, beta_graph, or gamma_temporal must be > 0.")
+            raise ValueError(
+                "At least one of alpha_vector, beta_graph, or gamma_temporal must be > 0."
+            )
         return self
 
 
 class EvidenceHit(BaseModel):
     """Normalized retrieval hit with provenance and optional temporal metadata."""
 
-    doc_id: str = Field(..., min_length=1, description="Paper ID, arXiv ID, or chunk identifier.")
+    doc_id: str = Field(
+        ..., min_length=1, description="Paper ID, arXiv ID, or chunk identifier."
+    )
     content: str = Field(..., description="Retrieved text, caption, or graph summary.")
-    source: str = Field(..., description="Originating retriever or store (e.g., faiss_text, neo4j).")
+    source: str = Field(
+        ..., description="Originating retriever or store (e.g., qdrant_hf384, neo4j_paper, faiss_text)."
+    )
     score: float = Field(..., description="Fused or raw retrieval score.")
     timestamp: float | None = Field(
         default=None, description="Publication year or Unix timestamp for decay weighting."
@@ -57,9 +63,21 @@ class HybridQueryRequest(BaseModel):
         le=5.0,
         description="Decay rate applied to paper age relative to reference_year.",
     )
+    session_id: str | None = Field(
+        default=None,
+        description="Optional active session/namespace ID used to scope Qdrant collections.",
+    )
+    rel_types: list[str] | None = Field(
+        default=None,
+        description="Optional Neo4j relationship type filter (e.g., ['CITES', 'EXTENDS']).",
+    )
     include_vector_demo: bool = Field(
-        default=True,
+        default=False,
         description="Fallback to deterministic sample hits when no live retriever callback is wired.",
+    )
+    include_graph_demo: bool = Field(
+        default=False,
+        description="Allow synthetic graph seed candidates when Neo4j returns no matches.",
     )
     weights: HybridWeights | None = Field(
         default=None, description="Optional per-request score fusion weight overrides."
@@ -75,6 +93,11 @@ class HybridQueryResponse(BaseModel):
     weights: HybridWeights
     capabilities: dict[str, bool] = Field(default_factory=dict)
     hits: list[EvidenceHit] = Field(default_factory=list)
+    retrieval_mode: str = Field(
+        default="live",
+        description="Execution path used: 'live', 'hybrid_fallback', or 'demo_seeds'.",
+    )
+    warnings: list[str] = Field(default_factory=list)
 
 
 class GraphNeighborResponse(BaseModel):

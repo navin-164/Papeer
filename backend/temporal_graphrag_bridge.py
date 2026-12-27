@@ -16,6 +16,11 @@ try:
 except Exception:  # pragma: no cover
     GraphDatabase = None  # type: ignore[assignment]
 
+try:
+    from backend.graph_ingestion_hook import resolve_paper_target
+except Exception:  # pragma: no cover
+    resolve_paper_target = None  # type: ignore[assignment]
+
 
 @dataclass
 class RetrievalHit:
@@ -185,7 +190,7 @@ class TemporalGraphRAGBridge:
         self._driver: Any = None
         self.neo4j_connected: bool = False
         self.last_error: str | None = None
-        
+
     def capabilities(self) -> dict[str, bool]:
         return {
             "neo4j_driver": GraphDatabase is not None,
@@ -279,6 +284,26 @@ class TemporalGraphRAGBridge:
 
         session_kwargs = {"database": self.database} if self.database else {}
         with self._driver.session(**session_kwargs) as session:
+            # Resolve to a single canonical Paper node first so partial titles
+            # do not mix neighbors from multiple unrelated papers.
+            resolved_doc_id: str | None = None
+            if callable(resolve_paper_target):
+                try:
+                    resolved = resolve_paper_target(session, target)
+                    if resolved and resolved.get("doc_id"):
+                        resolved_doc_id = str(resolved["doc_id"]).strip()
+                except Exception:
+                    resolved_doc_id = None
+
+            if resolved_doc_id:
+                rows = self._query_neighbors_cypher(
+                    session,
+                    f"(n.doc_id = $resolved_doc_id OR n.arxiv_id = $resolved_doc_id OR n.id = $resolved_doc_id){rel_filter}",
+                    {**base_params, "resolved_doc_id": resolved_doc_id},
+                )
+                if rows:
+                    return rows
+
             # Stage 1: Exact ID match
             rows = self._query_neighbors_cypher(
                 session,
@@ -306,7 +331,7 @@ class TemporalGraphRAGBridge:
                 )
 
             return []
-        
+
     def fuse_and_rank(
         self,
         query: str,
@@ -409,8 +434,8 @@ class TemporalGraphRAGBridge:
             formatted_context=formatted,
             neo4j_connected=self.neo4j_connected,
             elapsed_ms=elapsed_ms,
-        )    
-            
+        )
+
     def score_hybrid(
         self,
         vector_hits: list[RetrievalHit] | None = None,
