@@ -80,37 +80,13 @@ def _is_within_session_dir(store: SessionStore, session_id: str, img_path: str) 
         return False
 
 
-def _collect_shown_visuals(
-    artifact_map: dict[int, list[dict[str, Any]]],
-) -> tuple[set[str], set[tuple[str, Any, str]]]:
-    shown_paths: set[str] = set()
-    shown_keys: set[tuple[str, Any, str]] = set()
-    for arts in artifact_map.values():
-        for art in arts or []:
-            raw_path = str(art.get("image_path") or "").strip()
-            if raw_path:
-                try:
-                    shown_paths.add(str(Path(raw_path).resolve()))
-                except Exception:
-                    shown_paths.add(raw_path)
-            shown_keys.add(
-                (
-                    str(art.get("doc_id") or ""),
-                    art.get("page", 0),
-                    str(art.get("artifact_type") or "figure").lower(),
-                )
-            )
-    return shown_paths, shown_keys
-
-
 def _retrieve_chat_visuals(
     store: SessionStore,
     session_id: str,
     query: str,
     *,
-    shown_paths: set[str] | None = None,
-    shown_keys: set[tuple[str, Any, str]] | None = None,
     max_results: int = 2,
+    min_score: float = 0.15,
 ) -> list[dict[str, Any]]:
     if search_visual_artifacts is None or not _VISUAL_CHAT_RE.search(query):
         return []
@@ -124,95 +100,69 @@ def _retrieve_chat_visuals(
             session_id=session_id,
             query=query,
             top_k=15,
-            min_score=0.15,
+            min_score=min_score,
         )
     except Exception:
         return []
 
     scoped = [
         item
-        for item in candidates
-        if str(item.get("doc_id") or "") in allowed_doc_ids
-        and _is_within_session_dir(store, session_id, str(item.get("image_path") or ""))
+        for item in (candidates or [])
+        if _is_within_session_dir(store, session_id, str(item.get("image_path") or ""))
+        and (
+            str(item.get("doc_id") or "") in allowed_doc_ids
+            or Path(str(item.get("image_path") or "")).parent.name in allowed_doc_ids
+        )
     ]
     if not scoped:
         return []
 
-    shown_paths = shown_paths or set()
-    shown_keys = shown_keys or set()
-
     wants_table = bool(_TABLE_QUERY_RE.search(query))
     wants_figure = bool(_FIGURE_QUERY_RE.search(query))
-    ref_matches = [
-        (m.group(1).lower(), m.group(2))
-        for m in _ARTIFACT_REF_RE.finditer(query)
-    ]
+    ref_matches = [(m.group(1).lower(), m.group(2)) for m in _ARTIFACT_REF_RE.finditer(query)]
     query_tokens = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2}
 
-    def _is_already_shown(item: dict[str, Any]) -> bool:
-        raw_path = str(item.get("image_path") or "").strip()
-        try:
-            resolved = str(Path(raw_path).resolve()) if raw_path else ""
-        except Exception:
-            resolved = raw_path
-        key = (
-            str(item.get("doc_id") or ""),
-            item.get("page", 0),
-            str(item.get("artifact_type") or "figure").lower(),
-        )
-        return (resolved in shown_paths) or (key in shown_keys)
-
-    def _ranking_key(item: dict[str, Any]) -> tuple[int, float]:
+    def _score_item(item: dict[str, Any]) -> float:
         score = float(item.get("score") or 0.0)
         art_type = str(item.get("artifact_type") or "").lower()
         caption = str(item.get("caption") or "").lower()
+        fname = Path(str(item.get("image_path") or "")).name.lower()
 
         if wants_table and not wants_figure:
-            score += 0.04 if art_type == "table" else -0.03
+            score += 0.05 if art_type == "table" else -0.03
         elif wants_figure and not wants_table:
-            score += 0.04 if art_type == "figure" else -0.03
+            score += 0.05 if art_type == "figure" else -0.03
 
         for kind, num in ref_matches:
             expected_type = "table" if kind.startswith("tab") else "figure"
-            if art_type == expected_type and re.search(rf"\b{num}\b", caption):
-                score += 0.12
+            if art_type == expected_type and (re.search(rf"\b{num}\b", caption) or f"_p{num}_" in fname):
+                score += 0.20
 
-        if query_tokens and caption:
-            overlap = sum(1 for tok in query_tokens if tok in caption)
-            score += min(overlap * 0.015, 0.045)
+        if query_tokens:
+            haystack = f"{caption} {fname}"
+            overlap = sum(1 for tok in query_tokens if tok in haystack)
+            score += min(overlap * 0.02, 0.08)
 
-        unseen_tier = 0 if _is_already_shown(item) else 1
-        return (unseen_tier, score)
+        return score
 
-    ranked = sorted(scoped, key=_ranking_key, reverse=True)
+    ranked = sorted(scoped, key=_score_item, reverse=True)
 
-    unseen_picks: list[dict[str, Any]] = []
-    fallback_picks: list[dict[str, Any]] = []
-    seen_dedup: set[tuple[Any, ...]] = set()
-
+    picks: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
     for item in ranked:
-        doc_id = str(item.get("doc_id") or "")
-        page = item.get("page", 0)
-        art_type = str(item.get("artifact_type") or "figure").lower()
-        norm_caption = re.sub(r"\s+", " ", str(item.get("caption") or "").strip().lower())[:80]
-        dedup_key = (doc_id, page, art_type, norm_caption)
-        if dedup_key in seen_dedup:
+        raw_path = str(item.get("image_path") or "").strip()
+        try:
+            norm_path = str(Path(raw_path).resolve()) if raw_path else ""
+        except Exception:
+            norm_path = raw_path
+        if not norm_path or norm_path in seen_paths:
             continue
-        seen_dedup.add(dedup_key)
-
-        if _is_already_shown(item):
-            fallback_picks.append(item)
-        else:
-            unseen_picks.append(item)
-
-        if len(unseen_picks) == max_results:
+        seen_paths.add(norm_path)
+        picks.append(item)
+        if len(picks) == max_results:
             break
 
-    if unseen_picks:
-        return unseen_picks
-    if ref_matches:
-        return fallback_picks[:1]
-    return []
+    return picks
 
 
 def _render_chat_image(img_path: str, caption: str, art_type: str) -> None:
@@ -463,13 +413,10 @@ def _render_chat_tab(store: SessionStore, session_id: str) -> None:
             result = graph.invoke(initial_state, config=config)
             answer = result.get("answer") or "No answer generated."
             store.append_message(session_id, "assistant", answer, mode="chat")
-            shown_paths, shown_keys = _collect_shown_visuals(artifact_map)
             attachments = _retrieve_chat_visuals(
                 store,
                 session_id,
                 prompt,
-                shown_paths=shown_paths,
-                shown_keys=shown_keys,
                 max_results=2,
             )
 
