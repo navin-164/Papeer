@@ -181,8 +181,8 @@ def extract_and_index_pdf_visuals(
                     if not rect:
                         continue
                     try:
-                        clip = fitz.Rect(rect)
-                        if clip.width < 80 or clip.height < 40:
+                        clip = fitz.Rect(rect) & page.rect
+                        if clip.width < 40 or clip.height < 24:
                             continue
                         pix = page.get_pixmap(clip=clip, dpi=150)
                         img_path = out_dir / f"table_p{page_num}_{t_idx}.png"
@@ -200,17 +200,62 @@ def extract_and_index_pdf_visuals(
                         )
                     except Exception:
                         continue
+
+            # 3. Fallback for vector figures (e.g., TikZ/matplotlib drawings with 0 raster XObjects)
+            page_has_figure = any(
+                a.get("page") == page_num and a.get("artifact_type") == "figure"
+                for a in artifacts
+            )
+            if not page_has_figure and len(artifacts) < max_artifacts_per_doc:
+                drawings = page.get_drawings() or []
+                if len(drawings) >= 5:
+                    rects = [d.get("rect") for d in drawings if d.get("rect")]
+                    if rects:
+                        union_rect = fitz.Rect(rects[0])
+                        for r in rects[1:]:
+                            union_rect |= fitz.Rect(r)
+                        union_rect &= page.rect
+                        if union_rect.width >= 80 and union_rect.height >= 60:
+                            caption = _extract_page_figure_caption(page, union_rect)
+                            try:
+                                pix = page.get_pixmap(clip=union_rect, dpi=150)
+                                img_path = out_dir / f"fig_p{page_num}_vec.png"
+                                pix.save(str(img_path))
+                                artifacts.append(
+                                    {
+                                        "image_path": str(img_path),
+                                        "artifact_type": "figure",
+                                        "doc_id": doc_id,
+                                        "page": page_num,
+                                        "caption": caption or f"Vector figure on page {page_num}",
+                                        **({"arxiv_id": arxiv_id} if arxiv_id else {}),
+                                        **({"year": year} if year is not None else {}),
+                                    }
+                                )
+                            except Exception:
+                                pass
     finally:
         doc.close()
 
     if not artifacts:
         return {"extracted": 0, "indexed": 0}
 
+    deduped_artifacts: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for art in artifacts:
+        raw_path = str(art.get("image_path") or "").strip()
+        norm_path = str(Path(raw_path).resolve()) if raw_path else ""
+        if norm_path and norm_path in seen_paths:
+            continue
+        if norm_path:
+            seen_paths.add(norm_path)
+        deduped_artifacts.append(art)
+
     try:
-        indexed = upsert_visual_artifacts(session_id, artifacts)
-        return {"extracted": len(artifacts), "indexed": indexed}
+        indexed = upsert_visual_artifacts(session_id, deduped_artifacts)
+        return {"extracted": len(deduped_artifacts), "indexed": indexed}
     except Exception as exc:
-        return {"extracted": len(artifacts), "indexed": 0, "error": str(exc)}
+        return {"extracted": len(deduped_artifacts), "indexed": 0, "error": str(exc)}
 
 
 def _extract_docs_from_pdf(pdf_path: Path) -> list[Document]:

@@ -53,14 +53,166 @@ _VISUAL_CHAT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TABLE_QUERY_RE = re.compile(r"\b(table|bleu|results?|metrics?|benchmark|scores?)\b", re.IGNORECASE)
+_FIGURE_QUERY_RE = re.compile(r"\b(fig(?:ure)?|architecture|diagram|attention|chart|plot)\b", re.IGNORECASE)
+_ARTIFACT_REF_RE = re.compile(r"\b(fig(?:ure)?|table)\s*#?\s*(\d+)\b", re.IGNORECASE)
 
-def _retrieve_chat_visuals(session_id: str, query: str) -> list[dict[str, Any]]:
+
+def _session_doc_ids(store: SessionStore, session_id: str) -> set[str]:
+    try:
+        return {
+            str(d["doc_id"])
+            for d in store.list_documents(session_id)
+            if d.get("doc_id")
+        }
+    except Exception:
+        return set()
+
+
+def _is_within_session_dir(store: SessionStore, session_id: str, img_path: str) -> bool:
+    if not img_path:
+        return False
+    try:
+        session_root = (store.data_dir / session_id).resolve()
+        resolved = Path(img_path).resolve()
+        return resolved.exists() and (resolved == session_root or session_root in resolved.parents)
+    except Exception:
+        return False
+
+
+def _collect_shown_visuals(
+    artifact_map: dict[int, list[dict[str, Any]]],
+) -> tuple[set[str], set[tuple[str, Any, str]]]:
+    shown_paths: set[str] = set()
+    shown_keys: set[tuple[str, Any, str]] = set()
+    for arts in artifact_map.values():
+        for art in arts or []:
+            raw_path = str(art.get("image_path") or "").strip()
+            if raw_path:
+                try:
+                    shown_paths.add(str(Path(raw_path).resolve()))
+                except Exception:
+                    shown_paths.add(raw_path)
+            shown_keys.add(
+                (
+                    str(art.get("doc_id") or ""),
+                    art.get("page", 0),
+                    str(art.get("artifact_type") or "figure").lower(),
+                )
+            )
+    return shown_paths, shown_keys
+
+
+def _retrieve_chat_visuals(
+    store: SessionStore,
+    session_id: str,
+    query: str,
+    *,
+    shown_paths: set[str] | None = None,
+    shown_keys: set[tuple[str, Any, str]] | None = None,
+    max_results: int = 2,
+) -> list[dict[str, Any]]:
     if search_visual_artifacts is None or not _VISUAL_CHAT_RE.search(query):
         return []
+
+    allowed_doc_ids = _session_doc_ids(store, session_id)
+    if not allowed_doc_ids:
+        return []
+
     try:
-        return search_visual_artifacts(session_id=session_id, query=query, top_k=3, min_score=0.18)
+        candidates = search_visual_artifacts(
+            session_id=session_id,
+            query=query,
+            top_k=15,
+            min_score=0.15,
+        )
     except Exception:
         return []
+
+    scoped = [
+        item
+        for item in candidates
+        if str(item.get("doc_id") or "") in allowed_doc_ids
+        and _is_within_session_dir(store, session_id, str(item.get("image_path") or ""))
+    ]
+    if not scoped:
+        return []
+
+    shown_paths = shown_paths or set()
+    shown_keys = shown_keys or set()
+
+    wants_table = bool(_TABLE_QUERY_RE.search(query))
+    wants_figure = bool(_FIGURE_QUERY_RE.search(query))
+    ref_matches = [
+        (m.group(1).lower(), m.group(2))
+        for m in _ARTIFACT_REF_RE.finditer(query)
+    ]
+    query_tokens = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2}
+
+    def _is_already_shown(item: dict[str, Any]) -> bool:
+        raw_path = str(item.get("image_path") or "").strip()
+        try:
+            resolved = str(Path(raw_path).resolve()) if raw_path else ""
+        except Exception:
+            resolved = raw_path
+        key = (
+            str(item.get("doc_id") or ""),
+            item.get("page", 0),
+            str(item.get("artifact_type") or "figure").lower(),
+        )
+        return (resolved in shown_paths) or (key in shown_keys)
+
+    def _ranking_key(item: dict[str, Any]) -> tuple[int, float]:
+        score = float(item.get("score") or 0.0)
+        art_type = str(item.get("artifact_type") or "").lower()
+        caption = str(item.get("caption") or "").lower()
+
+        if wants_table and not wants_figure:
+            score += 0.04 if art_type == "table" else -0.03
+        elif wants_figure and not wants_table:
+            score += 0.04 if art_type == "figure" else -0.03
+
+        for kind, num in ref_matches:
+            expected_type = "table" if kind.startswith("tab") else "figure"
+            if art_type == expected_type and re.search(rf"\b{num}\b", caption):
+                score += 0.12
+
+        if query_tokens and caption:
+            overlap = sum(1 for tok in query_tokens if tok in caption)
+            score += min(overlap * 0.015, 0.045)
+
+        unseen_tier = 0 if _is_already_shown(item) else 1
+        return (unseen_tier, score)
+
+    ranked = sorted(scoped, key=_ranking_key, reverse=True)
+
+    unseen_picks: list[dict[str, Any]] = []
+    fallback_picks: list[dict[str, Any]] = []
+    seen_dedup: set[tuple[Any, ...]] = set()
+
+    for item in ranked:
+        doc_id = str(item.get("doc_id") or "")
+        page = item.get("page", 0)
+        art_type = str(item.get("artifact_type") or "figure").lower()
+        norm_caption = re.sub(r"\s+", " ", str(item.get("caption") or "").strip().lower())[:80]
+        dedup_key = (doc_id, page, art_type, norm_caption)
+        if dedup_key in seen_dedup:
+            continue
+        seen_dedup.add(dedup_key)
+
+        if _is_already_shown(item):
+            fallback_picks.append(item)
+        else:
+            unseen_picks.append(item)
+
+        if len(unseen_picks) == max_results:
+            break
+
+    if unseen_picks:
+        return unseen_picks
+    if ref_matches:
+        return fallback_picks[:1]
+    return []
 
 
 def _render_chat_image(img_path: str, caption: str, art_type: str) -> None:
@@ -232,6 +384,8 @@ def _render_documents_panel(store: SessionStore, session_id: str) -> None:
 
 def _load_session_artifact_map(store: SessionStore, session_id: str) -> dict[int, list[dict[str, Any]]]:
     artifact_map_key = f"chat_artifacts_{session_id}"
+    allowed_doc_ids = _session_doc_ids(store, session_id)
+
     persisted: dict[int, list[dict[str, Any]]] = {}
     if hasattr(store, "get_session_attachments"):
         try:
@@ -241,8 +395,20 @@ def _load_session_artifact_map(store: SessionStore, session_id: str) -> dict[int
 
     cached: dict[int, list[dict[str, Any]]] = st.session_state.get(artifact_map_key) or {}
     merged: dict[int, list[dict[str, Any]]] = {**persisted, **cached}
-    st.session_state[artifact_map_key] = merged
-    return merged
+
+    filtered: dict[int, list[dict[str, Any]]] = {}
+    for msg_idx, arts in merged.items():
+        valid = [
+            a
+            for a in (arts or [])
+            if (not a.get("doc_id") or str(a.get("doc_id")) in allowed_doc_ids)
+            and _is_within_session_dir(store, session_id, str(a.get("image_path") or ""))
+        ]
+        if valid:
+            filtered[msg_idx] = valid
+
+    st.session_state[artifact_map_key] = filtered
+    return filtered
 
 
 def _render_chat_tab(store: SessionStore, session_id: str) -> None:
@@ -262,12 +428,12 @@ def _render_chat_tab(store: SessionStore, session_id: str) -> None:
             if msg["role"] == "assistant":
                 for art in artifact_map.get(idx, []):
                     img_path = art.get("image_path")
-                    if img_path and Path(img_path).exists():
+                    if img_path and _is_within_session_dir(store, session_id, str(img_path)):
                         art_type = str(art.get("artifact_type", "figure")).lower()
                         label = f"{art_type.title()} (p.{art.get('page', '?')})"
                         caption_text = str(art.get("caption") or "").strip()
                         caption = f"{label} — {caption_text}" if caption_text else label
-                        _render_chat_image(img_path, caption, art_type)
+                        _render_chat_image(str(img_path), caption, art_type)
 
     mode = st.radio("Prompt mode", ["Chat (LangGraph)", "BTW (Quick side question)"], horizontal=True)
     prompt = st.chat_input("Ask about this session's papers or verify a claim...")
@@ -297,7 +463,15 @@ def _render_chat_tab(store: SessionStore, session_id: str) -> None:
             result = graph.invoke(initial_state, config=config)
             answer = result.get("answer") or "No answer generated."
             store.append_message(session_id, "assistant", answer, mode="chat")
-            attachments = _retrieve_chat_visuals(session_id, prompt)
+            shown_paths, shown_keys = _collect_shown_visuals(artifact_map)
+            attachments = _retrieve_chat_visuals(
+                store,
+                session_id,
+                prompt,
+                shown_paths=shown_paths,
+                shown_keys=shown_keys,
+                max_results=2,
+            )
 
         updated_messages = store.get_messages(session_id)
         if attachments and updated_messages:
