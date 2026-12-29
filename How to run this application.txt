@@ -1,3 +1,4 @@
 How to run this application?
 
+(.venv-2) E:\DA_Classes\semester 4\Project Phase 2\graph_rag_2>uvicorn api.main:app --reload
 (.venv-2) E:\DA_Classes\semester 4\Project Phase 2\graph_rag_2>streamlit run app.py
